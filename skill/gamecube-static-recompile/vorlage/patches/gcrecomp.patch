@@ -507,6 +507,48 @@ index d6a2ba7..46c8e70 100644
          hw_write32_hle(this, addr, val);
          return;
      }
+diff --git a/tools/recompiler/cfg_builder.cpp b/tools/recompiler/cfg_builder.cpp
+index 47cba32..573dc72 100644
+--- a/tools/recompiler/cfg_builder.cpp
++++ b/tools/recompiler/cfg_builder.cpp
+@@ -431,6 +431,27 @@ void CFG::build_blocks(Function& func, const DOLFile& dol) {
+     }
+ }
+ 
++// Table base set up far away from the bctr, e.g. ahead of a loop that keeps it in a callee-saved register. Looks through the whole
++// function (from stwu r1 to the next stwu r1) and only answers when exactly one lis/addi pair builds the register.
++static uint32_t far_table_base(uint32_t bctr_addr, uint32_t reg, const DOLFile& dol) {
++    if (reg < 14 || reg > 31) return 0;
++    auto prologue = [&](uint32_t at) { return (dol.read32(at) & 0xFFFF8000u) == 0x94218000u; };   // stwu r1, -N(r1)
++    uint32_t at = bctr_addr;
++    while (dol.is_code(at) && !prologue(at)) at -= 4;
++    if (!dol.is_code(at)) return 0;
++    uint32_t val[32] = {0}, base = 0; bool set[32] = {false};
++    for (at += 4; dol.is_code(at) && !prologue(at); at += 4) {
++        const uint32_t raw = dol.read32(at), op = PPC_OP(raw), rd = PPC_RD(raw), ra = PPC_RA(raw);
++        if (op == 15 && ra == 0) { val[rd] = raw << 16; set[rd] = true; }
++        else if (op == 14 && set[ra]) {
++            const uint32_t v = val[ra] + (uint32_t)(int32_t)(int16_t)raw;
++            if (rd == reg) { if (base && base != v) return 0; base = v; }
++            val[rd] = v; set[rd] = true;
++        }
++    }
++    return base;
++}
++
+ // Detect jump tables by backscanning from a bctr instruction.
+ // Looks for the classic GCC pattern:
+ //   cmplwi rX, N          (bounds check: N = table size)
+@@ -511,7 +532,8 @@ std::vector<uint32_t> CFG::detect_jump_table(const Function& func, uint32_t bctr
+     uint32_t table_base = 0;
+     if (lwzx_ra < 32 && reg_set[lwzx_ra])      table_base = reg_val[lwzx_ra];
+     else if (lwzx_rb < 32 && reg_set[lwzx_rb]) table_base = reg_val[lwzx_rb];
+-    else return targets;
++    else table_base = far_table_base(bctr_addr, lwzx_ra, dol);
++    if (!table_base) return targets;
+     const bool found_mtctr = true, found_lwzx = true, found_base = table_base != 0;
+ 
+     if (!found_mtctr || !found_lwzx || !found_base || !found_bounds) return targets;
 diff --git a/tools/recompiler/main.cpp b/tools/recompiler/main.cpp
 index ee8e593..3ba7c2a 100644
 --- a/tools/recompiler/main.cpp

@@ -7,8 +7,10 @@ Kernlaufzeit gebaut; dessen Grafik ist für Windows/D3D11. Nach Änderungen in `
 ## Ablauf in `scripts/build.sh`
 
 1. Erster Durchgang findet Funktionen über Sprungziele.
-2. `extra_funcs.py` ergänzt Einstiege, die nur über Zeiger erreicht werden: jede Adresse direkt nach `blr`/`rfi`.
-3. Zweiter Durchgang mit dieser Liste. Fehlt ein Einstieg, meldet die Laufzeit beim indirekten Aufruf eine unbekannte Adresse.
+2. `extra_funcs.py` ergänzt Einstiege, die nur über Zeiger erreicht werden: jede Adresse direkt nach `blr`/`rfi`,
+   dazu die Weiterleitungen der C++-Mehrfachvererbung (`addi r3,r3,-N; b Ziel`), die auch auf ein `b` folgen.
+3. Zweiter Durchgang mit dieser Liste. Fehlt ein Einstieg, meldet die Laufzeit beim indirekten Aufruf `Unresolved call`
+   und macht weiter, als wäre nichts gewesen. Bei uns fehlte so das Aufblenden nach dem Kampf. Das Protokoll nach jedem Lauf danach absuchen.
 4. `hle_patch.py` ersetzt die Rümpfe aller Funktionen aus `symbols.csv` durch einen Aufruf der eigenen Fassung.
 
 Ein sauberer Build übersetzt über 10 000 Funktionen. Danach baut `cmake --build launcher/build` nur noch Geändertes.
@@ -17,6 +19,7 @@ Ein sauberer Build übersetzt über 10 000 Funktionen. Danach baut `cmake --buil
 
 - **Einstieg:** Liegt ein Tail-Call-Ziel vor der Funktion, beginnt der erzeugte Code mit dem falschen Block. Fix: `goto` zum Einstieg.
 - **ra = 0** in indizierten Ladebefehlen (`lbzx`, `lhzx`, `lwzx`, `dcbz`) heißt „Wert 0“, nicht Register r0.
+- **Sprungtabellen**, deren Adresse weit vor dem `bctr` in ein Register geladen wird, werden in der ganzen Funktion gesucht.
 - **Rc-Bit:** CR0 muss bei allen Arithmetik- und Logikbefehlen gesetzt werden.
 - **Bedingte Rücksprünge** mit CTR und CR (`bdnzflr` usw.) waren falsch.
 - **Vertauschte Opcodes:** `subfme`/`subfze`; `mtsr`, `mtsrin`, `mfsr`, `mfsrin`.

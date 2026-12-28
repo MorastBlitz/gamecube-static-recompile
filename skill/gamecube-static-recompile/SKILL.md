@@ -67,6 +67,7 @@ Do not start a milestone before the check of the previous one holds.
 | Audio pitch wrong | AI DMA is 32 kHz, not 48 kHz (AICR bit 6) |
 | Hum after enabling surround | unknown AX command aborts the list (0x10, 0x13 Pro Logic II) |
 | Movies sit too low, cut off at the bottom | the game draws them taller (512 lines) than it outputs (464) |
+| Picture stays black but the game responds | missing function: `Unresolved call` in `gc.log`, the call silently did nothing |
 | Stutter although FPS says 60 | own limiter fights the display; pace by the display clock |
 | Crash on quitting, only sometimes | `exit()` frees data the guest thread still uses |
 | Save damaged after restoring a card | card file overwritten while the game had it open |

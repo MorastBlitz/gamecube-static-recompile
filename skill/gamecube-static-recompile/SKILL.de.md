@@ -62,6 +62,7 @@ Eine Etappe erst beginnen, wenn die Prüfung der vorigen bestanden ist.
 | Tonhöhe falsch | AI-DMA läuft mit 32 kHz, nicht 48 kHz (AICR Bit 6) |
 | Brummen bei Surround | unbekanntes AX-Kommando bricht die Liste ab (0x10, 0x13 Pro Logic II) |
 | Filme sitzen zu tief, unten abgeschnitten | das Spiel zeichnet sie höher (512 Zeilen), als es ausgibt (464) |
+| Bild bleibt schwarz, das Spiel reagiert aber | fehlende Funktion: `Unresolved call` in `gc.log`, der Aufruf ging still ins Leere |
 | Ruckeln trotz 60 FPS | eigener Begrenzer arbeitet gegen den Bildschirm; nach dem Bildschirmtakt richten |
 | Absturz beim Beenden, nur manchmal | `exit()` räumt Daten ab, die der Gast-Thread noch benutzt |
 | Spielstand nach dem Wiederherstellen beschädigt | Kartendatei überschrieben, während das Spiel sie offen hatte |

@@ -7,8 +7,10 @@ built; its graphics backend is Windows/D3D11. After changing `tools/gcrecomp`, r
 ## Steps in `scripts/build.sh`
 
 1. The first pass finds functions through branch targets.
-2. `extra_funcs.py` adds entries that are only reached through pointers: every address right after `blr`/`rfi`.
-3. Second pass with that list. A missing entry shows up as an unknown address in an indirect call.
+2. `extra_funcs.py` adds entries that are only reached through pointers: every address right after `blr`/`rfi`,
+   plus the forwarding stubs of C++ multiple inheritance (`addi r3,r3,-N; b target`), which may also follow a `b`.
+3. Second pass with that list. If an entry is missing, the runtime logs `Unresolved call` at the indirect call
+   and carries on as if nothing had happened. In our port this lost the fade-in after a battle. Search the log for it after every run.
 4. `hle_patch.py` replaces the body of every function in `symbols.csv` with a call to our own version.
 
 A clean build compiles more than 10,000 functions. After that `cmake --build launcher/build` only builds what changed.
@@ -17,6 +19,7 @@ A clean build compiles more than 10,000 functions. After that `cmake --build lau
 
 - **Entry point:** if a tail-call target lies before the function, the generated code started with the wrong block. Fix: `goto` the entry.
 - **ra = 0** in indexed loads (`lbzx`, `lhzx`, `lwzx`, `dcbz`) means the value 0, not register r0.
+- **Jump tables** whose address is loaded into a register far ahead of the `bctr` are searched for in the whole function.
 - **Rc bit:** CR0 must be set for all arithmetic and logic instructions.
 - **Conditional returns** using CTR and CR (`bdnzflr` etc.) were wrong.
 - **Swapped opcodes:** `subfme`/`subfze`; `mtsr`, `mtsrin`, `mfsr`, `mfsrin`.
