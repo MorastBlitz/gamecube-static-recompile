@@ -21,7 +21,7 @@ const LINEAR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 fn lines(filter: u8) -> u32 { if filter == 3 { 240 } else { 480 } }
 
 const SHADER: &str = r#"
-struct U { rect: vec4<f32>, mode: u32, frame: u32, win: vec2<u32>, scan: vec4<f32> };   // win = Fenstergröße in Pixeln, scan.x = Stärke der Bildzeilen 0..1
+struct U { rect: vec4<f32>, mode: u32, frame: u32, win: vec2<u32>, scan: vec4<f32> };   // win = Fenstergröße in Pixeln, scan.x = Stärke der Bildzeilen 0..1, scan.y = 1: Leistungsanzeige im Gehäuse, scan.z = Gamma des Spielbilds (2.2 geteilt durch die Helligkeit)
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var img: texture_2d<f32>;
 @group(0) @binding(2) var ovl: texture_2d<f32>;
@@ -36,6 +36,7 @@ const SRC = vec2<f32>(640.0, 480.0);
 }
 fn tap(uv: vec2<f32>) -> vec3<f32> { return textureSampleLevel(img, smp, uv, 0.0).rgb; }
 fn lin(c: vec3<f32>) -> vec3<f32> { return pow(c, vec3<f32>(2.2)); }
+fn lit(c: vec3<f32>) -> vec3<f32> { return pow(c, vec3<f32>(u.scan.z)); }   // wie lin, aber mit der eingestellten Helligkeit: nur für das Spielbild
 
 // Pixelkanten bleiben scharf, werden aber über genau einen Bildschirmpixel geglättet
 fn sharp(uv: vec2<f32>) -> vec3<f32> {
@@ -46,9 +47,9 @@ fn sharp(uv: vec2<f32>) -> vec3<f32> {
 
 // Mittelwert über einen Bildpunkt der Vorlage (640x480), falls das Spiel intern höher aufgelöst zeichnet
 fn area(uv: vec2<f32>) -> vec3<f32> {
-    if (textureDimensions(img).x <= 640u) { return lin(tap(uv)); }
+    if (textureDimensions(img).x <= 640u) { return lit(tap(uv)); }
     let o = 0.25 / SRC;
-    return (lin(tap(uv + o)) + lin(tap(uv - o)) + lin(tap(uv + vec2<f32>(o.x, -o.y))) + lin(tap(uv + vec2<f32>(-o.x, o.y)))) * 0.25;
+    return (lit(tap(uv + o)) + lit(tap(uv - o)) + lit(tap(uv + vec2<f32>(o.x, -o.y))) + lit(tap(uv + vec2<f32>(-o.x, o.y)))) * 0.25;
 }
 
 // Vorstufen des Röhrenfilters. Sie hängen nur vom Spielbild ab und werden je Bild einmal klein berechnet statt für jeden Bildschirmpixel.
@@ -58,7 +59,7 @@ fn area(uv: vec2<f32>) -> vec3<f32> {
 }
 @fragment fn pre_halo(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let uv = pos.xy / vec2<f32>(f32(HALO_W), f32(HALO_H)); var g = vec3<f32>(0.0);
-    for (var i = 0; i < 8; i++) { let a = f32(i) * 0.7854; g += lin(tap(uv + vec2<f32>(cos(a), sin(a)) * 4.5 / SRC)); }
+    for (var i = 0; i < 8; i++) { let a = f32(i) * 0.7854; g += lit(tap(uv + vec2<f32>(cos(a), sin(a)) * 4.5 / SRC)); }
     return vec4<f32>(g / 8.0, 1.0);
 }
 
@@ -97,7 +98,7 @@ fn crt(uv0: vec2<f32>, px: vec2<f32>, strong: bool) -> vec3<f32> {
         let d = vec3<f32>((y - 0.5 - l) / w);
         col += amp * exp(-0.5 * d * d);
     }
-    if (depth < 1.0) { col = mix(lin(tap(uv)), col, depth); }
+    if (depth < 1.0) { col = mix(lit(tap(uv)), col, depth); }
     col += textureSampleLevel(halo, smp, uv, 0.0).rgb * select(0.05, 0.09, strong);
     // Streifenmaske (Rot/Grün/Blau), Helligkeit im Mittel ausgeglichen
     let tri = max(3.0, round(u.rect.z / 800.0));
@@ -116,10 +117,10 @@ fn crt(uv0: vec2<f32>, px: vec2<f32>, strong: bool) -> vec3<f32> {
     var c = vec3<f32>(0.0);
     if (all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0))) {
         switch u.mode {
-            case 1u: { c = sharp(uv); }
+            case 1u: { c = pow(lit(sharp(uv)), vec3<f32>(1.0 / 2.2)); }
             case 2u: { c = crt(uv, pos.xy, false); }
             case 3u: { c = crt(uv, pos.xy, true); }
-            default: { c = tap(uv); }
+            default: { c = pow(lit(tap(uv)), vec3<f32>(1.0 / 2.2)); }
         }
     }
     if (u.frame > 0u) {
@@ -132,7 +133,7 @@ fn crt(uv0: vec2<f32>, px: vec2<f32>, strong: bool) -> vec3<f32> {
                 let m = 1.0 - abs(1.0 - clamp(abs(warp(uv)), vec2<f32>(0.0), vec2<f32>(1.3)));   // am Rand gespiegelt
                 let q = sign(uv - 0.5) * m * 0.5 + 0.5;
                 var g = vec3<f32>(0.0);
-                for (var i = 0; i < 8; i++) { let a = f32(i) * 0.7854 + 0.3; g += lin(tap(q + vec2<f32>(cos(a), sin(a)) * (6.0 + 16.0 * t) / SRC)); }
+                for (var i = 0; i < 8; i++) { let a = f32(i) * 0.7854 + 0.3; g += lit(tap(q + vec2<f32>(cos(a), sin(a)) * (6.0 + 16.0 * t) / SRC)); }
                 b += g / 8.0 * 0.22 * pow(1.0 - max(t, 0.0), 2.0);
             }
             c = pow(lin(c) + b * clamp(d + 1.0, 0.0, 1.0), vec3<f32>(1.0 / 2.2));
@@ -142,6 +143,8 @@ fn crt(uv0: vec2<f32>, px: vec2<f32>, strong: bool) -> vec3<f32> {
     return vec4<f32>(o.rgb + c * (1.0 - o.a), 1.0);
 }
 "#;
+
+fn shader() -> String { format!("const BEAM_W = {BEAM_W}; const HALO_W = {}; const HALO_H = {};\n{SHADER}{}", HALO.0, HALO.1, include_str!("bezel.wgsl")) }
 
 #[link(name = "objc")]
 extern "C" { fn sel_registerName(n: *const u8) -> *mut c_void; fn objc_msgSend(); }
@@ -178,10 +181,30 @@ fn layout(w: u32, h: u32, st: &Settings) -> ([f32; 4], bool) {
     ([((w - rw) / 2.0).floor(), ((h - rh) / 2.0).floor(), rw, rh], frame)
 }
 
+/// Platz für die Leistungsanzeige im linken Seitenteil des Gehäuses (x, y, Breite, Höhe in Pixeln). Maße in Bildhöhen wie in bezel.wgsl.
+/// `None` ohne Gehäuse oder wenn die Seiten zu schmal sind.
+pub fn side_panel(w: u32, h: u32, st: &Settings) -> Option<[f32; 4]> {
+    let (r, frame) = layout(w, h, st); if !frame { return None; }
+    let k = r[3]; let (x, win) = (r[0] / k, h as f32 / k);
+    let (x0, x1, bottom) = match st.frame {
+        1 => (0.024, x - 0.050, win * 0.93 - 0.012),
+        2 => (0.020, x - 0.062, win - 0.072),
+        _ => { let e = x - 0.040; let a = ((e - 0.012) * 0.5).min(0.105); let m = (e + 0.010) * 0.5; (m - a * 0.92, m + a * 0.92, win - 0.022 - a * 1.6) }
+    };
+    let inset = if st.frame == 1 { 0.010 } else { 0.0 };
+    let (x0, x1) = (x0 + inset, x1 - inset);
+    if x1 - x0 < 0.062 { return None; }
+    Some([x0 * k, win * 0.5 * k, (x1 - x0) * k, (bottom - win * 0.5) * k])
+}
+/// Seitenverhältnis des Spielbilds im Fenster
+pub fn picture_aspect(w: u32, h: u32, st: &Settings) -> f32 { let r = layout(w, h, st).0; r[2] / r[3] }
+/// Linker Rand des Spielbilds
+pub fn picture_x(w: u32, h: u32, st: &Settings) -> f32 { layout(w, h, st).0[0] }
+
 pub struct Presenter {
     view: *mut c_void, surface: wgpu::Surface<'static>, device: wgpu::Device, queue: wgpu::Queue, cfg: wgpu::SurfaceConfiguration,
     pipe: wgpu::RenderPipeline, bez_pipe: wgpu::RenderPipeline, beam_pipe: wgpu::RenderPipeline, halo_pipe: wgpu::RenderPipeline, bgl: wgpu::BindGroupLayout, pre_bgl: wgpu::BindGroupLayout, ubuf: wgpu::Buffer, samp: wgpu::Sampler,
-    img: Arc<wgpu::Texture>, ovl: wgpu::Texture, bez: wgpu::Texture, bez_key: (u32, u32, u8, u8), beam: wgpu::Texture, halo: wgpu::Texture, bind: wgpu::BindGroup, pre_bind: wgpu::BindGroup,
+    img: Arc<wgpu::Texture>, ovl: wgpu::Texture, bez: wgpu::Texture, bez_key: (u32, u32, u8, u8, bool), beam: wgpu::Texture, halo: wgpu::Texture, bind: wgpu::BindGroup, pre_bind: wgpu::BindGroup,
     frame: Option<Arc<OutTex>>, shared: Vec<(u64, Arc<wgpu::Texture>)>,
 }
 
@@ -199,7 +222,7 @@ impl Presenter {
         let cfg = wgpu::SurfaceConfiguration { usage: wgpu::TextureUsages::RENDER_ATTACHMENT, format: FMT, width: w, height: h, present_mode: if std::env::var("GC_NOVSYNC").is_ok() { wgpu::PresentMode::Immediate } else { wgpu::PresentMode::AutoVsync },
             desired_maximum_frame_latency: 2, alpha_mode: wgpu::CompositeAlphaMode::Auto, view_formats: vec![] };
         surface.configure(&device, &cfg);
-        let m = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(format!("const BEAM_W = {BEAM_W}; const HALO_W = {}; const HALO_H = {};\n{SHADER}{}", HALO.0, HALO.1, include_str!("bezel.wgsl")).into()) });
+        let m = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(shader().into()) });
         let tex = |b| wgpu::BindGroupLayoutEntry { binding: b, visibility: wgpu::ShaderStages::FRAGMENT, count: None,
             ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false } };
         let uni = wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::FRAGMENT, count: None, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None } };
@@ -221,7 +244,7 @@ impl Presenter {
         let img = Arc::new(texture(&device, 640, 480, RGBA)); let ovl = texture(&device, w, h, RGBA); let bez = texture(&device, 1, 1, RGBA);
         let (beam, halo) = (texture(&device, BEAM_W, lines(st.filter), LINEAR), texture(&device, HALO.0, HALO.1, LINEAR));
         let bind = bind(&device, &bgl, &ubuf, &samp, &[(1, &img), (2, &ovl), (4, &bez), (5, &beam), (6, &halo)]); let pre_bind = self::bind(&device, &pre_bgl, &ubuf, &samp, &[(1, &img)]);
-        Ok(Presenter { view, surface, device, queue, cfg, pipe, bez_pipe, beam_pipe, halo_pipe, bgl, pre_bgl, ubuf, samp, img, ovl, bez, bez_key: (0, 0, 0, 0), beam, halo, bind, pre_bind, frame: None, shared: Vec::new() })
+        Ok(Presenter { view, surface, device, queue, cfg, pipe, bez_pipe, beam_pipe, halo_pipe, bgl, pre_bgl, ubuf, samp, img, ovl, bez, bez_key: (0, 0, 0, 0, false), beam, halo, bind, pre_bind, frame: None, shared: Vec::new() })
     }
 
     fn rebind(&mut self) {
@@ -254,6 +277,27 @@ impl Presenter {
         }
     }
 
+    /// Ist das Fenster im Vollbild von macOS (eigener Space, erlaubt den Spielmodus)?
+    pub fn fullscreen(&self) -> bool {
+        unsafe {
+            let ptr: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
+            let uint: extern "C" fn(*mut c_void, *mut c_void) -> u64 = std::mem::transmute(objc_msgSend as *const ());
+            let win = ptr(self.view, sel_registerName(c"window".as_ptr() as *const u8));
+            !win.is_null() && uint(win, sel_registerName(c"styleMask".as_ptr() as *const u8)) & (1 << 14) != 0
+        }
+    }
+    pub fn toggle_fullscreen(&self) {
+        unsafe {
+            let ptr: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
+            let set: extern "C" fn(*mut c_void, *mut c_void, u64) = std::mem::transmute(objc_msgSend as *const ());
+            let act: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) = std::mem::transmute(objc_msgSend as *const ());
+            let win = ptr(self.view, sel_registerName(c"window".as_ptr() as *const u8));
+            if win.is_null() { return; }
+            set(win, sel_registerName(c"setCollectionBehavior:".as_ptr() as *const u8), 1 << 7);   // FullScreenPrimary
+            act(win, sel_registerName(c"toggleFullScreen:".as_ptr() as *const u8), std::ptr::null_mut());
+        }
+    }
+
     /// Aktuelle Größe in Pixeln; `true`, wenn sie sich seit dem letzten Aufruf geändert hat (Menüebene ist dann leer).
     pub fn resize(&mut self) -> (usize, usize, bool) {
         let (w, h) = pixel_size(self.view);
@@ -278,9 +322,11 @@ impl Presenter {
     }
     /// Bild aus dem Hauptspeicher (0x00RRGGBB): Software-Renderer und Tests
     pub fn set_pixels(&mut self, px: &[u32], w: u32, h: u32) {
+        self.set_rgba(&px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect::<Vec<u8>>(), w, h);
+    }
+    pub fn set_rgba(&mut self, px: &[u8], w: u32, h: u32) {
         let t = texture(&self.device, w, h, RGBA);
-        let b: Vec<u8> = px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
-        upload(&self.queue, &t, w, h, &b);
+        upload(&self.queue, &t, w, h, px);
         self.img = Arc::new(t); self.frame = None; self.rebind();
     }
     /// Menüebene in Fenstergröße, RGBA mit eingerechneter Deckkraft. Hochgeladen wird nur der Bereich `r` (x0, y0, x1, y1).
@@ -314,9 +360,12 @@ impl Presenter {
         for (i, v) in r.iter().enumerate() { b[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes()); }
         for (i, v) in [st.filter as u32, if frame { st.frame as u32 } else { 0 }, w, h].iter().enumerate() { b[16 + 4 * i..20 + 4 * i].copy_from_slice(&v.to_le_bytes()); }
         b[32..36].copy_from_slice(&(st.scan as f32 / 100.0).to_le_bytes());
+        let panel = st.stats > 0 && side_panel(w, h, st).is_some();
+        b[36..40].copy_from_slice(&(panel as u8 as f32).to_le_bytes());
+        b[40..44].copy_from_slice(&(2.2 / (st.bright.max(1) as f32 / 100.0)).to_le_bytes());
         self.queue.write_buffer(&self.ubuf, 0, &b);
         if st.filter >= 2 && self.beam.height() != lines(st.filter) { self.beam = texture(&self.device, BEAM_W, lines(st.filter), LINEAR); self.rebind(); }
-        let key = (w, h, st.filter, st.frame);
+        let key = (w, h, st.filter, st.frame, panel);
         if !frame || self.bez_key == key { return; }
         self.bez_key = key;
         self.bez = texture(&self.device, w, h, RGBA);
@@ -388,4 +437,31 @@ fn bind(d: &wgpu::Device, l: &wgpu::BindGroupLayout, u: &wgpu::Buffer, s: &wgpu:
     let mut e = vec![wgpu::BindGroupEntry { binding: 0, resource: u.as_entire_binding() }, wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(s) }];
     e.extend(v.iter().map(|(b, v)| wgpu::BindGroupEntry { binding: *b, resource: wgpu::BindingResource::TextureView(v) }));
     d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: l, entries: &e })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shader_is_valid() {
+        use wgpu::naga::{front::wgsl, valid::{Capabilities, ValidationFlags, Validator}};
+        let src = shader(); let m = wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+        if let Err(e) = Validator::new(ValidationFlags::all(), Capabilities::empty()).validate(&m) { panic!("{}", e.emit_to_string(&src)); }
+    }
+    #[test]
+    fn side_panel_lies_beside_the_picture() {
+        for frame in 1..CASES.len() as u8 { for (w, h) in [(2940, 1846), (2850, 1782), (1920, 1080)] {
+            let st = Settings { frame, filter: 3, aspect: 0, ..Settings::default() };
+            let (r, _) = layout(w, h, &st); let p = side_panel(w, h, &st).unwrap();
+            assert!(p[0] > 0.0 && p[2] > 0.06 * r[3] && p[0] + p[2] < r[0] && p[1] > 0.0 && p[1] + p[3] < h as f32, "{frame} {w}x{h}: {p:?} {r:?}");
+        } }
+    }
+    #[test]
+    fn no_side_panel_without_housing_or_room() {
+        let st = Settings { frame: 2, filter: 3, aspect: 0, ..Settings::default() };
+        assert_eq!(side_panel(2376, 1654, &st), None);                                    // Seiten zu schmal
+        assert_eq!(side_panel(2940, 1846, &Settings { aspect: 2, ..st.clone() }), None);
+        assert_eq!(side_panel(2940, 1846, &Settings { frame: 0, ..st.clone() }), None);
+        assert_eq!(side_panel(2940, 1846, &Settings { filter: 0, ..st }), None);
+    }
 }

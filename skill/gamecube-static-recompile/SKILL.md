@@ -48,6 +48,7 @@ Do not start a milestone before the check of the previous one holds.
 | 7 | Saving | save, restart, load, keep playing | [runtime.md](references/en/runtime.md) |
 | 8 | Speed | measured in the real window over a heavy scene | [testing-performance.md](references/en/testing-performance.md) |
 | 9 | Extras | menu, filters, skipping intros, hooks | [game-hooks.md](references/en/game-hooks.md) |
+| 10 | Finished app | starts by double click with only the ISOs; quitting repeatedly in the running game leaves no crash report | [finished-app.md](references/en/finished-app.md) |
 
 ## Symptom → cause
 
@@ -65,7 +66,10 @@ Do not start a milestone before the check of the previous one holds.
 | Bars or stale text in menus | texture cache checks too few bytes of a dynamic texture |
 | Audio pitch wrong | AI DMA is 32 kHz, not 48 kHz (AICR bit 6) |
 | Hum after enabling surround | unknown AX command aborts the list (0x10, 0x13 Pro Logic II) |
+| Movies sit too low, cut off at the bottom | the game draws them taller (512 lines) than it outputs (464) |
 | Stutter although FPS says 60 | own limiter fights the display; pace by the display clock |
+| Crash on quitting, only sometimes | `exit()` frees data the guest thread still uses |
+| Save damaged after restoring a card | card file overwritten while the game had it open |
 
 ## Common mistakes
 
@@ -74,3 +78,4 @@ Do not start a milestone before the check of the previous one holds.
 - **Trusting an FPS counter.** It may count presents. Look at frame intervals.
 - **Blind scripted key presses.** Loading times shift, a press lands in the wrong menu and overwrites a save.
 - **Declaring a feature done from the log.** Look at the screenshot.
+- **Taking "does not happen" for fixed.** Widen the time window until a race fails reliably, then fix it.

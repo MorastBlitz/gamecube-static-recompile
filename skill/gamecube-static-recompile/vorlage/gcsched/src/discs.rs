@@ -1,8 +1,9 @@
 //! Wo liegen die beiden Disc-Images? Die Pfade stehen in `~/Library/Application Support/<Name>/discs.ini`. Fehlt dort ein Eintrag oder die Datei selbst,
 //! fragt ein Dateidialog danach. Welche Disc eine Datei enthält, wird aus ihrem Kopf gelesen, nicht aus dem Namen.
 
-use std::ffi::c_char;
-use std::io::Read;
+use std::ffi::{c_char, CStr};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::{AtomicI32, Ordering::Relaxed}, Mutex};
 
@@ -22,13 +23,36 @@ pub fn identify(p: &Path) -> Result<usize, String> {
     Ok(h[6] as usize)
 }
 
-/// Ort der ini. Eine ältere Datei im Arbeitsordner zieht einmalig um.
-fn default_ini(home: &Path, work: &Path) -> PathBuf {
+/// Ordner für alles, was das Programm anlegt: Speicherkarte, Einstellungen, Disc-Pfade, Protokoll
+fn data_dir(home: &Path) -> PathBuf {
     let dir = home.join("Library/Application Support").join(NAME);
     if let Err(e) = std::fs::create_dir_all(&dir) { eprintln!("[DISC] {}: {e}", dir.display()); }
-    let (new, old) = (dir.join("discs.ini"), work.join("discs.ini"));
-    if !new.exists() && old.exists() && std::fs::copy(&old, &new).is_ok() { let _ = std::fs::remove_file(&old); }
-    new
+    dir
+}
+fn user_dir() -> PathBuf { data_dir(Path::new(&std::env::var_os("HOME").unwrap_or_default())) }
+
+/// Macht den Datenordner zum Arbeitsordner. Liefert 0, wenn das nicht geht.
+#[no_mangle]
+pub extern "C" fn gcdisc_enter_data_dir() -> i32 { std::env::set_current_dir(user_dir()).is_ok() as i32 }
+
+/// Das Spielprogramm (main.dol) aus dem Disc-Image; seine Lage steht im Disc-Kopf bei 0x420, die Länge ergibt sich aus den 18 Abschnitten
+fn read_dol(iso: &Path) -> std::io::Result<Vec<u8>> {
+    let mut f = std::fs::File::open(iso)?;
+    let be = |b: &[u8]| u32::from_be_bytes(b.try_into().unwrap()) as u64;
+    let mut o = [0u8; 4]; f.seek(SeekFrom::Start(0x420))?; f.read_exact(&mut o)?;
+    let mut h = [0u8; 0x100]; f.seek(SeekFrom::Start(be(&o)))?; f.read_exact(&mut h)?;
+    let size = (0..18).map(|i| be(&h[4 * i..][..4]) + be(&h[0x90 + 4 * i..][..4])).max().unwrap();
+    let mut d = Vec::new(); f.seek(SeekFrom::Start(be(&o)))?; f.take(size).read_to_end(&mut d)?;
+    if (d.len() as u64) < size { return Err(std::io::ErrorKind::UnexpectedEof.into()); }
+    Ok(d)
+}
+/// main.dol für den Launcher. Der Speicher bleibt bis zum Programmende belegt; NULL, wenn sich das Image nicht lesen lässt.
+#[no_mangle]
+pub unsafe extern "C" fn gcdisc_dol(iso: *const c_char, len: *mut usize) -> *mut u8 {
+    match read_dol(Path::new(std::ffi::OsStr::from_bytes(CStr::from_ptr(iso).to_bytes()))) {
+        Ok(d) => { *len = d.len(); d.leak().as_mut_ptr() }
+        Err(e) => { eprintln!("[DISC] main.dol nicht lesbar: {e}"); std::ptr::null_mut() }
+    }
 }
 
 type Discs = [Option<PathBuf>; 2];
@@ -79,7 +103,7 @@ fn locate(ini: &Path, running: bool) -> Discs {
     let mut note = String::new();
     while d[..DISCS].iter().any(|x| x.is_none()) {
         let mut dlg = rfd::FileDialog::new().set_title(prompt(&d, &note, running)).add_filter("GameCube-Disc-Image", &["iso", "gcm", "ISO", "GCM"]);
-        if let Some(dir) = d.iter().flatten().next().and_then(|p| p.parent()).map(PathBuf::from).or_else(|| std::env::current_dir().ok()) { dlg = dlg.set_directory(dir); }
+        if let Some(dir) = d.iter().flatten().next().and_then(|p| p.parent()) { dlg = dlg.set_directory(dir); }
         let Some(files) = pick(dlg) else { break };
         note = assign(&mut d, &files).join("\n");
         save(ini, &d);
@@ -97,8 +121,7 @@ pub unsafe extern "C" fn gcdisc_locate(d1: *mut c_char, d2: *mut c_char, cap: us
     ok as i32
 }
 fn ini() -> PathBuf {
-    std::env::var_os("GC_DISCS").map(PathBuf::from)   // Testhilfe
-        .unwrap_or_else(|| default_ini(Path::new(&std::env::var_os("HOME").unwrap_or_default()), Path::new(".")))
+    std::env::var_os("GC_DISCS").map(PathBuf::from).unwrap_or_else(|| user_dir().join("discs.ini"))   // GC_DISCS: Testhilfe
 }
 unsafe fn put(p: &Option<PathBuf>, out: *mut c_char, cap: usize) {
     let s = p.as_ref().map(|p| p.display().to_string()).unwrap_or_default(); let n = s.len().min(cap - 1);
@@ -170,13 +193,32 @@ mod tests {
         assert!(prompt(&[x(), None], "Fehler.", false).starts_with("Fehler.\nBitte Disc 2 von"));
     }
     #[test]
-    fn old_ini_moves_to_user_directory() {
-        let t = dir("home"); let (home, work) = (t.join("home"), t.join("work")); std::fs::create_dir_all(&work).unwrap();
-        std::fs::write(work.join("discs.ini"), "disc1=/a.iso\n").unwrap();
-        let ini = default_ini(&home, &work);
-        assert_eq!(std::fs::read_to_string(&ini).unwrap(), "disc1=/a.iso\n"); assert!(!work.join("discs.ini").exists());
-        std::fs::write(work.join("discs.ini"), "alt").unwrap();   // eine vorhandene neue Datei wird nicht überschrieben
-        assert_eq!(default_ini(&home, &work), ini); assert_eq!(std::fs::read_to_string(&ini).unwrap(), "disc1=/a.iso\n");
+    fn data_dir_is_created_in_application_support() {
+        let t = dir("home"); let d = data_dir(&t);
+        assert_eq!(d, t.join("Library/Application Support").join(NAME)); assert!(d.is_dir());
+        std::fs::remove_dir_all(t).unwrap();
+    }
+    /// Disc-Image mit einer DOL bei 0x500: ein Code-Abschnitt (8 Byte), dahinter ein Datenabschnitt (4 Byte), danach fremde Daten
+    fn image_with_dol(dir: &Path) -> (PathBuf, Vec<u8>) {
+        let mut dol = vec![0u8; 0x100]; let mut put = |o: usize, v: u32| dol[o..o + 4].copy_from_slice(&v.to_be_bytes());
+        put(0x00, 0x100); put(0x90, 8);            // Text 0: Lage, Größe
+        put(0x1C, 0x108); put(0x1C + 0x90, 4);     // Daten 0
+        dol.extend(1..=12u8);
+        let p = image(dir, "dol.iso", GAME, 0); let mut iso = std::fs::read(&p).unwrap(); iso.resize(0x500, 0);
+        iso[0x420..0x424].copy_from_slice(&0x500u32.to_be_bytes()); iso.extend(&dol); iso.extend([0xEE; 32]);
+        std::fs::write(&p, iso).unwrap(); (p, dol)
+    }
+    #[test]
+    fn dol_is_read_from_disc_image() {
+        let t = dir("dol"); let (iso, dol) = image_with_dol(&t);
+        assert_eq!(read_dol(&iso).unwrap(), dol);
+        std::fs::remove_dir_all(t).unwrap();
+    }
+    #[test]
+    fn truncated_disc_image_yields_no_dol() {
+        let t = dir("dolcut"); let (iso, _) = image_with_dol(&t);
+        std::fs::File::options().write(true).open(&iso).unwrap().set_len(0x606).unwrap();
+        assert!(read_dol(&iso).is_err());
         std::fs::remove_dir_all(t).unwrap();
     }
     #[test]

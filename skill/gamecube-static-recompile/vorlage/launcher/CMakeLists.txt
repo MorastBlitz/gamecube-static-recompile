@@ -14,4 +14,4 @@ add_executable(@SLUG@ main.cpp os_sched.cpp dsp_hle.cpp di_hle.cpp si_hle.cpp ex
 add_dependencies(@SLUG@ gcsched_build)
 target_include_directories(@SLUG@ PRIVATE ../recompiled)
 target_compile_options(@SLUG@ PRIVATE -O1 -w -fwrapv)
-target_link_libraries(@SLUG@ PRIVATE gcrecomp_runtime gcrecomp_tools ${GCSCHED_LIB} "-framework Cocoa" "-framework CoreFoundation" "-framework CoreGraphics" "-framework AppKit" "-framework Foundation" "-framework Metal" "-framework QuartzCore" "-framework IOKit" "-framework CoreServices" "-framework Carbon" "-framework MetalKit" "-framework AudioToolbox" "-framework CoreVideo")
+target_link_libraries(@SLUG@ PRIVATE gcrecomp_runtime gcrecomp_tools ${GCSCHED_LIB} "-framework Cocoa" "-framework CoreFoundation" "-framework CoreGraphics" "-framework AppKit" "-framework Foundation" "-framework Metal" "-framework QuartzCore" "-framework IOKit" "-framework CoreServices" "-framework Carbon" "-framework MetalKit" "-framework AudioToolbox" "-framework CoreVideo" "-framework CoreMedia" "-framework AVFoundation")

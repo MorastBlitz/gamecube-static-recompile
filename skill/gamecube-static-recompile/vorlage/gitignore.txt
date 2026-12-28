@@ -6,6 +6,7 @@
 /dol/
 /memcard*.raw
 /cover/
+/startup/
 /bench/
 # Aus der DOL erzeugt
 /recompiled/

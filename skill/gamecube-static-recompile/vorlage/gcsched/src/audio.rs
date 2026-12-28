@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering:
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+pub const GAME_RATE: u32 = 32000;           // Rate der Startanimation; das Spiel stellt seine danach selbst ein
 const CAP: usize = 1 << 14;                 // Stereo-Samples (0,5 s)
 const TARGET: usize = 1280;                 // Ziel-Füllstand: 40 ms
 static RING: [AtomicU32; CAP] = [const { AtomicU32::new(0) }; CAP];
@@ -56,12 +57,28 @@ pub unsafe extern "C" fn gcau_push(p: *const u8, bytes: usize) {
 pub extern "C" fn gcau_dma(rate: u32) {
     if RATE.swap(rate, Relaxed) == rate || rate == 0 { return; }
     eprintln!("[AI] DMA an, {rate} Hz");
+    open(rate);
+}
+
+/// Tonausgabe beim ersten Mal öffnen und den Taktgeber starten, später nur die Rate anpassen
+fn open(rate: u32) {
+    static OPENED: AtomicU32 = AtomicU32::new(0); let before = OPENED.swap(rate, Relaxed);
     static START: std::sync::Once = std::sync::Once::new();
     START.call_once(|| {
         let quiet = ["GC_HEADLESS", "GC_NOAUDIO", "GC_TURBO"].iter().any(|v| std::env::var(v).is_ok());
         if !quiet { match unsafe { ca::start(rate) } { Ok(()) => DEVICE.store(true, Relaxed), Err(e) => eprintln!("[AI] keine Tonausgabe: {e}") } }
         std::thread::Builder::new().name("ai".into()).spawn(ticker).unwrap();
     });
+    if before != 0 && before != rate && DEVICE.load(Relaxed) { if let Err(e) = unsafe { ca::set_rate(rate) } { eprintln!("[AI] Rate {rate} Hz nicht einstellbar: {e}"); } }
+}
+
+/// Fertigen Ton (32 kHz) vor dem Spiel ausgeben. Kehrt zurück, wenn alles im Puffer steht oder `stop` gesetzt ist; mehr als 0,1 s liegt nie darin.
+pub fn play(s: &[(i16, i16)], stop: &AtomicBool) { open(GAME_RATE); feed(s, stop) }
+fn feed(s: &[(i16, i16)], stop: &AtomicBool) {
+    for &(a, b) in s {
+        while fill() >= GAME_RATE as usize / 10 { if stop.load(Relaxed) { return; } std::thread::sleep(Duration::from_millis(2)); }
+        let h = HEAD.load(Relaxed); RING[h % CAP].store((a as u16 as u32) << 16 | b as u16 as u32, Relaxed); HEAD.store(h.wrapping_add(1), Release);
+    }
 }
 
 fn ticker() {
@@ -107,6 +124,9 @@ mod ca {
         fn AudioUnitSetProperty(u: *mut c_void, id: u32, scope: u32, el: u32, d: *const c_void, n: u32) -> i32;
         fn AudioUnitInitialize(u: *mut c_void) -> i32;
         fn AudioOutputUnitStart(u: *mut c_void) -> i32;
+        fn AudioOutputUnitStop(u: *mut c_void) -> i32;
+        fn AudioUnitUninitialize(u: *mut c_void) -> i32;
+        #[cfg(test)] fn AudioUnitGetProperty(u: *mut c_void, id: u32, scope: u32, el: u32, d: *mut c_void, n: *mut u32) -> i32;
     }
 
     unsafe extern "C" fn render(_: *mut c_void, _: *mut u32, _: *const c_void, _: u32, n: u32, l: *mut BufList) -> i32 {
@@ -133,17 +153,57 @@ mod ca {
     }
 
     pub unsafe fn start(rate: u32) -> Result<(), String> {
-        let cc = |s: &[u8; 4]| u32::from_be_bytes(*s);
-        let ck = |what: &str, r: i32| if r == 0 { Ok(()) } else { Err(format!("{what}: {r}")) };
         let c = AudioComponentFindNext(std::ptr::null_mut(), &Desc { ty: cc(b"auou"), sub: cc(b"def "), man: cc(b"appl"), flags: 0, mask: 0 });
         if c.is_null() { return Err("kein Ausgabegerät".into()); }
         let mut u = std::ptr::null_mut();
         ck("InstanceNew", AudioComponentInstanceNew(c, &mut u))?;
-        let f = Asbd { rate: rate as f64, id: cc(b"lpcm"), flags: 1 | 8, bpp: 8, fpp: 1, bpf: 8, ch: 2, bits: 32, res: 0 };   // f32, verschachtelt
-        ck("StreamFormat", AudioUnitSetProperty(u, 8, 1, 0, &f as *const _ as *const c_void, std::mem::size_of::<Asbd>() as u32))?;
+        format(u, rate)?;
         let cb = CbStruct { f: render, ctx: std::ptr::null_mut() };
         ck("RenderCallback", AudioUnitSetProperty(u, 23, 1, 0, &cb as *const _ as *const c_void, std::mem::size_of::<CbStruct>() as u32))?;
         ck("Initialize", AudioUnitInitialize(u))?;
-        ck("Start", AudioOutputUnitStart(u))
+        ck("Start", AudioOutputUnitStart(u))?; UNIT.store(u, Relaxed); Ok(())
+    }
+    static UNIT: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+    fn ck(what: &str, r: i32) -> Result<(), String> { if r == 0 { Ok(()) } else { Err(format!("{what}: {r}")) } }
+    fn cc(s: &[u8; 4]) -> u32 { u32::from_be_bytes(*s) }
+    unsafe fn format(u: *mut c_void, rate: u32) -> Result<(), String> {
+        let f = Asbd { rate: rate as f64, id: cc(b"lpcm"), flags: 1 | 8, bpp: 8, fpp: 1, bpf: 8, ch: 2, bits: 32, res: 0 };   // f32, verschachtelt
+        ck("StreamFormat", AudioUnitSetProperty(u, 8, 1, 0, &f as *const _ as *const c_void, std::mem::size_of::<Asbd>() as u32))
+    }
+    /// Neue Abtastrate; die Umrechnung auf das Gerät macht CoreAudio
+    pub unsafe fn set_rate(rate: u32) -> Result<(), String> {
+        let u = UNIT.load(Relaxed); ck("Stop", AudioOutputUnitStop(u))?; ck("Uninitialize", AudioUnitUninitialize(u))?;
+        format(u, rate)?; ck("Initialize", AudioUnitInitialize(u))?; ck("Start", AudioOutputUnitStart(u))
+    }
+    #[cfg(test)]
+    pub fn stop() { unsafe { AudioOutputUnitStop(UNIT.load(Relaxed)); } }
+    #[cfg(test)]
+    pub fn rate_now() -> f64 {
+        let mut f = Asbd { rate: 0.0, id: 0, flags: 0, bpp: 0, fpp: 0, bpf: 0, ch: 0, bits: 0, res: 0 }; let mut n = std::mem::size_of::<Asbd>() as u32;
+        unsafe { AudioUnitGetProperty(UNIT.load(Relaxed), 8, 1, 0, &mut f as *mut _ as *mut c_void, &mut n) }; f.rate
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    static RING_USE: Mutex<()> = Mutex::new(());   // beide Tests benutzen denselben Ringpuffer
+    #[test]
+    fn game_may_use_another_rate_than_the_boot_animation() {
+        let _g = RING_USE.lock().unwrap(); open(GAME_RATE); if !DEVICE.load(Relaxed) { return; }   // Rechner ohne Tonausgabe
+        assert_eq!(ca::rate_now(), 32000.0); open(48000); assert_eq!(ca::rate_now(), 48000.0); open(GAME_RATE); assert_eq!(ca::rate_now(), 32000.0);
+        ca::stop();
+    }
+    #[test]
+    fn played_sound_arrives_complete_and_stops_when_told() {
+        let _g = RING_USE.lock().unwrap();
+        let s: Vec<(i16, i16)> = (0..9000).map(|i| (i as i16, -(i as i16))).collect(); let stop = AtomicBool::new(false); let mut got = vec![];
+        std::thread::scope(|t| {
+            t.spawn(|| feed(&s, &stop)); let t0 = Instant::now();
+            while got.len() < s.len() && t0.elapsed() < Duration::from_secs(3) { match pop() { Some(v) => got.push(v), None => std::thread::sleep(Duration::from_millis(1)) } }
+        });
+        assert!(got == s, "{} von {}", got.len(), s.len());
+        std::thread::scope(|t| { t.spawn(|| feed(&s, &stop)); std::thread::sleep(Duration::from_millis(50)); stop.store(true, Relaxed); });
+        let n = std::iter::from_fn(pop).count(); assert!(n > 0 && n <= 4000, "nach dem Überspringen höchstens 1/8 s Rest: {n}");
     }
 }

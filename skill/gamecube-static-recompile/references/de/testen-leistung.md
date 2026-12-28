@@ -4,7 +4,7 @@
 
     GC_HEADLESS=1 GC_TURBO=4 GC_SCRIPT_BYFRAME=1 GC_SCRIPT="1100:start,2700:a" \
     GC_SHOTSTART=100 GC_SHOTEVERY=100 GC_SHOTDIR=<Ordner> GC_MEMCARD=<Kopie> \
-    timeout 45 launcher/build/<Programm> dol/main.dol <iso> --run
+    timeout 45 launcher/build/<Programm> <iso> --run
     python3 scripts/shots.py <Ordner> bogen.png      # Kontaktbogen (braucht Pillow)
 
 | Schalter | Wirkung |
@@ -16,11 +16,23 @@
 | `GC_SCRIPT_BYFRAME=1` | zählt Bilder statt Zeit, dadurch wiederholbar |
 | `GC_SETTINGS`, `GC_MEMCARD`, `GC_DISCS` | andere Dateien für Tests |
 | `GC_UISHOT=<ppm>`, `GC_UISHOT_AT=n` | Bildschirmfoto des Fensters samt Menü und Filter |
-| `GC_MENU=n`, `GC_UINAV="Bild:u\|d\|l\|r\|o\|b\|m,…"` | Menü öffnen und bedienen |
+| `GC_MENU=n`, `GC_UINAV="Bild:u\|d\|l\|r\|o\|b\|m\|s,…"` | Menü öffnen und bedienen, `s` überspringt die Startanimation |
+| `GC_WINSIZE=<B>x<H>`, `GC_UIFRAME=<ppm>` | feste Fenstergröße; Testbild (640×480 oder Vielfache) statt des Spielbilds |
 
 - Höchstens zwei bis drei Läufe gleichzeitig: Jeder braucht im Turbo rund 3 GB, und sie bremsen sich gegenseitig.
 - Tasten erst drücken, wenn das Bild die erwartete Stelle zeigt. Bildnummern verschieben sich, sobald etwas übersprungen wird.
 - Ein Grün im Protokoll ersetzt nicht den Blick auf das Bild.
+
+## Seltene Abstürze nachweisen
+
+Neun normale Läufe zeigten den Absturz beim Beenden nicht, obwohl er beim Nutzer auftrat. Weg zum Nachweis: Absturzbericht lesen
+(`~/Library/Logs/DiagnosticReports/*.ips`: welcher Thread, was tut der andere gerade), dann das Zeitfenster in einer Testfassung künstlich
+verlängern (hier `usleep` im Destruktor eines früh angelegten globalen Objekts). Damit scheiterten 6 von 6 Läufen, nach der Korrektur keiner.
+
+## Was die Rust-Tests abdecken
+
+`cd gcsched && cargo test --release --lib`. Der Test `shader_is_valid` übersetzt die Shader der Bildausgabe; ohne ihn fällt ein Fehler dort
+erst beim Programmstart auf. Schnellere Zeichenroutinen werden Punkt für Punkt mit der einfachen Fassung verglichen.
 
 ## Leistung messen
 

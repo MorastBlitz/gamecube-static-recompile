@@ -22,6 +22,9 @@ Für Dinge, die das Spiel selbst nicht anbietet: Vorspann überspringen, überal
 
 - **Vorspann:** Das Spiel führte den Film in einer Tabelle als „nicht abbrechbar“. Tasten halfen deshalb nicht; der Aufruf der
   eigenen Abbruchfunktion, sobald der Film lief, schon.
+- **Filme mittig:** Das Spiel zeichnet Filme 512 Zeilen hoch, gibt aber nur 464 aus. Der Eingriff setzt die Höhe des Filmobjekts je Bild auf
+  464/512. Weg dorthin: `GC_DRAWLOG` zeigte Lage und Vertexformat der Filmfläche, eine Suche nach genau diesem `GXBegin` im Code die
+  Zeichenroutine, deren Aufrufer die Stelle, an der das Spiel Lage und Größe setzt.
 - **Überall speichern:** Der Speichermanager wird wie am Speicherpunkt angestoßen. Der Stand enthielt die genaue Position, brauchte
   aber zusätzlich die Nummer eines Speicherpunkts, sonst fehlten Listenname und Umgebung nach dem Laden.
 - **Sperren:** Nur zulassen, wenn der Modus „Erkunden“ aktiv, die Steuerung frei und kein Kinobalken da ist, und das eine Sekunde

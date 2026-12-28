@@ -7,12 +7,15 @@
 
 pub mod ax;
 pub mod audio;
+mod boot;
 pub mod canvas;
+mod card;
 pub mod discs;
 pub mod present;
 pub mod save;
 pub mod spiel;
 pub mod sysstat;
+mod gcpad;
 pub mod gx;
 pub mod ui;
 pub mod vsync;
@@ -200,13 +203,18 @@ pub extern "C" fn gcs_vblank_count() -> u64 {
     VBLANKS.load(Ordering::Relaxed)
 }
 
+/// Beim Beenden sofort aufhören: exit() würde sonst die C++-Daten (Funktionstabelle, Speicher) freigeben, während der Gast-Thread noch darauf
+/// rechnet, und das Programm stürzte dabei ab. Als zuletzt angemeldete exit-Funktion läuft diese vor allen Destruktoren, auch bei Cmd+Q.
+extern "C" fn stop_now() { unsafe { libc::fflush(std::ptr::null_mut()); libc::_exit(0) } }
+
 /// Führt `f` auf einem Thread mit großem Stack aus und wartet darauf (Gast-Hauptthread).
 #[no_mangle]
 pub extern "C" fn gcs_run_main(f: extern "C" fn()) {
+    unsafe { libc::atexit(stop_now) };
     let h = std::thread::Builder::new()
         .name("guest-main".into())
         .stack_size(256 << 20)
-        .spawn(move || f())
+        .spawn(move || { if std::env::var("GC_HEADLESS").is_err() { boot::wait(); } f() })
         .unwrap();
     // Hauptthread = Fenster (macOS verlangt das). Ohne Fenster (GC_HEADLESS) einfach warten.
     if std::env::var("GC_HEADLESS").is_ok() {

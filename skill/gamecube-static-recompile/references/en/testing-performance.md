@@ -4,7 +4,7 @@
 
     GC_HEADLESS=1 GC_TURBO=4 GC_SCRIPT_BYFRAME=1 GC_SCRIPT="1100:start,2700:a" \
     GC_SHOTSTART=100 GC_SHOTEVERY=100 GC_SHOTDIR=<folder> GC_MEMCARD=<copy> \
-    timeout 45 launcher/build/<program> dol/main.dol <iso> --run
+    timeout 45 launcher/build/<program> <iso> --run
     python3 scripts/shots.py <folder> sheet.png      # contact sheet (needs Pillow)
 
 | Switch | Effect |
@@ -16,11 +16,23 @@
 | `GC_SCRIPT_BYFRAME=1` | counts frames instead of time, hence repeatable |
 | `GC_SETTINGS`, `GC_MEMCARD`, `GC_DISCS` | other files for tests |
 | `GC_UISHOT=<ppm>`, `GC_UISHOT_AT=n` | screenshot of the window including menu and filter |
-| `GC_MENU=n`, `GC_UINAV="frame:u\|d\|l\|r\|o\|b\|m,…"` | open and operate the menu |
+| `GC_MENU=n`, `GC_UINAV="frame:u\|d\|l\|r\|o\|b\|m\|s,…"` | open and operate the menu, `s` skips the boot animation |
+| `GC_WINSIZE=<w>x<h>`, `GC_UIFRAME=<ppm>` | fixed window size; test picture (640×480 or multiples) instead of the game picture |
 
 - Two or three runs at a time at most: each needs about 3 GB in turbo mode, and they slow each other down.
 - Press buttons only when the picture shows the expected place. Frame numbers shift as soon as something is skipped.
 - A clean log does not replace looking at the picture.
+
+## Proving rare crashes
+
+Nine normal runs did not show the crash on quitting although the user had it. How to prove it: read the crash report
+(`~/Library/Logs/DiagnosticReports/*.ips`: which thread, and what is the other one doing), then widen the time window artificially in a
+test build (here `usleep` in the destructor of an early global object). That made 6 of 6 runs fail, and none after the fix.
+
+## What the Rust tests cover
+
+`cd gcsched && cargo test --release --lib`. The test `shader_is_valid` compiles the presentation shaders; without it a mistake there shows
+only when the program starts. Faster drawing routines are compared pixel by pixel with the plain version.
 
 ## Measuring
 

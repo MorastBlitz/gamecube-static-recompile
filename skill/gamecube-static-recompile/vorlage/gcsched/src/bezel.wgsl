@@ -98,6 +98,67 @@ fn case_wood(e: Geo) -> vec3<f32> {
     return c;
 }
 
+fn seg(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 { let d = b - a; return length(p - a - d * clamp(dot(p - a, d) / dot(d, d), 0.0, 1.0)); }
+// AV-Eingang: Schriftzug, darunter die Cinch-Buchsen für Bild (gelb) und Ton (weiß, rot); Farbe und Deckkraft
+fn av_input(q: vec2<f32>, px: f32) -> vec4<f32> {
+    let t = q - vec2<f32>(0.0, -0.0145); let hh = 0.0055;                  // halbe Schrifthöhe
+    let a = t - vec2<f32>(-0.0062, 0.0); let v = t - vec2<f32>(0.0062, 0.0);
+    var d = min(seg(a, vec2<f32>(-0.0044, hh), vec2<f32>(0.0, -hh)), seg(a, vec2<f32>(0.0044, hh), vec2<f32>(0.0, -hh)));
+    d = min(d, seg(a, vec2<f32>(-0.0028, 0.0018), vec2<f32>(0.0028, 0.0018)));
+    d = min(d, min(seg(v, vec2<f32>(-0.0044, -hh), vec2<f32>(0.0, hh)), seg(v, vec2<f32>(0.0044, -hh), vec2<f32>(0.0, hh))));
+    var c = vec3<f32>(0.62, 0.64, 0.66); var o = 1.0 - smoothstep(0.0009, 0.0009 + px, d);
+    for (var i = 0; i < 3; i++) {
+        let s = q - vec2<f32>((f32(i) - 1.0) * 0.0290, 0.0085); let l = length(s); let up = -s.y / 0.0095;
+        var plug = vec3<f32>(0.85, 0.55, 0.02);
+        if (i == 1) { plug = vec3<f32>(0.70, 0.70, 0.68); }
+        if (i == 2) { plug = vec3<f32>(0.62, 0.025, 0.020); }
+        var k = plug * (0.75 + 0.45 * up);                                 // farbiger Kunststoffring
+        k = mix(k, vec3<f32>(0.42, 0.43, 0.45) * (0.85 + 0.6 * up), 1.0 - smoothstep(0.0062 - px, 0.0062, l));   // Metallkragen
+        k = mix(k, vec3<f32>(0.006), 1.0 - smoothstep(0.0040 - px, 0.0040, l));
+        k = mix(k, vec3<f32>(0.30, 0.27, 0.20), 1.0 - smoothstep(0.0011, 0.0011 + px, l));                       // Mittelkontakt
+        let m = 1.0 - smoothstep(0.0095 - px, 0.0095, l); c = mix(c, k, m); o = max(o, m);
+    }
+    return vec4<f32>(c, o);
+}
+
+// Eingesteckte Cinch-Stecker, schräg von oben gesehen: Griff in der Kennfarbe, Knickschutz, dann das Kabel nach unten aus dem Bild
+fn av_plugs(c0: vec3<f32>, q: vec2<f32>, px: f32) -> vec3<f32> {
+    var c = c0; let y0 = 0.0085; if (q.y < y0 - 0.02 || abs(q.x) > 0.06) { return c; }
+    // erst alle Schatten, damit keiner auf einem Nachbarkabel liegt
+    for (var layer = 0; layer < 2; layer++) { for (var i = 0; i < 3; i++) {
+        let sx = (f32(i) - 1.0) * 0.0290; let y = q.y - y0;
+        let s = smoothstep(0.018, 0.085, y); let bend = 1.0 - 0.62 * s;
+        let mid = sx * bend + 0.0022 * sin(y * 60.0 + f32(i) * 2.1) * s;                         // die Kabel laufen locker zusammen
+        let slope = -sx * 0.62 * 6.0 * clamp((y - 0.018) / 0.067, 0.0, 1.0) * (1.0 - clamp((y - 0.018) / 0.067, 0.0, 1.0)) / 0.067;
+        let x = (q.x - mid) / sqrt(1.0 + slope * slope);
+        // halbe Breite entlang des Steckers: Griff, Absatz, Knickschutz, Kabel
+        var hw = 0.0034; if (y < 0.0290) { hw = 0.0052 - (y - 0.0200) * 0.16; } if (y < 0.0200) { hw = 0.0088 - 0.0010 * smoothstep(0.004, 0.0200, y); }
+        var d = abs(x) - hw; if (y < 0.0) { d = length(vec2<f32>(x, y)) - 0.0088; }
+        if (layer == 0) {
+            let sh = vec2<f32>(q.x - mid - 0.0035, y - 0.004); let e = select(abs(sh.x) - hw, length(sh) - 0.0088, y < 0.004);
+            c *= 1.0 - 0.60 * (1.0 - smoothstep(-0.002, 0.0055, e)); continue;
+        }
+        let a = 1.0 - smoothstep(-px, 0.0, d); if (a <= 0.0) { continue; }
+        var col = vec3<f32>(0.85, 0.50, 0.015);
+        if (i == 1) { col = vec3<f32>(0.68, 0.68, 0.66); }
+        if (i == 2) { col = vec3<f32>(0.60, 0.022, 0.018); }
+        let r = clamp(x / hw, -1.0, 1.0); let round = sqrt(max(1.0 - r * r, 0.0));
+        var k = vec3<f32>(0.0);
+        if (y < 0.0200) {
+            k = col * (0.28 + 0.80 * round);
+            if (y > 0.0045 && y < 0.0175) { k *= 0.72 + 0.28 * smoothstep(-0.2, 0.5, sin((y - 0.0045) * 6.2832 / 0.00325)); }   // Griffrillen
+            if (y < 0.0) { k = mix(k, col * 1.15, smoothstep(0.0088, 0.0050, length(vec2<f32>(x, y)))); }
+            k *= 1.0 - 0.45 * smoothstep(0.0185, 0.0200, y);
+        } else {
+            k = vec3<f32>(0.030, 0.031, 0.035) * (0.45 + 1.0 * round);
+            if (y < 0.0290) { k *= 0.65 + 0.5 * smoothstep(-0.2, 0.4, sin((y - 0.02) * 6.2832 / 0.0030)); }
+        }
+        k += vec3<f32>(0.20) * pow(max(1.0 - abs(r + 0.38) * 2.6, 0.0), 2.0) * select(0.35, 1.0, y < 0.0200);                    // Glanzlicht
+        c = mix(c, k, a);
+    } }
+    return c;
+}
+
 // Silbernes Kunststoffgehäuse mit gelochten Lautsprechern an beiden Seiten
 fn case_silver(e: Geo) -> vec3<f32> {
     let p = e.p; let win = e.win; let px = e.px;
@@ -113,7 +174,7 @@ fn case_silver(e: Geo) -> vec3<f32> {
     let seam = abs(x - inner); c *= 1.0 - 0.75 * (1.0 - smoothstep(0.0009, 0.0009 + px, seam)); c += vec3<f32>(0.10) * (1.0 - smoothstep(0.0, px * 1.5, abs(x - inner + 0.0022)));
     let x0 = 0.020; let x1 = inner - 0.016; let fw = x1 - x0;
     if (fw > 0.03) {
-        let low = select(0.24, 0.0, left);                // rechts bleibt unten Platz für die Tasten
+        let low = select(0.24, 0.24 * u.scan.y, left);    // rechts bleibt unten Platz für die Tasten, links für die Leistungsanzeige
         let top = 0.055; let bot = win.y - 0.055 - low;
         let q = vec2<f32>(x - (x0 + x1) * 0.5, p.y - (top + bot) * 0.5);
         let b = rbox(q, vec2<f32>(fw, bot - top) * 0.5, min(fw * 0.5, 0.030));
@@ -149,6 +210,9 @@ fn case_silver(e: Geo) -> vec3<f32> {
             let fl = rbox(o - vec2<f32>(0.0, 0.155), vec2<f32>(fw * 0.5, 0.028), 0.006);
             c = mix(c, vec3<f32>(0.045, 0.047, 0.052) * (1.5 - (o.y - 0.127) * 14.0), 1.0 - smoothstep(-px, 0.0, fl));
             c += vec3<f32>(0.14) * (1.0 - smoothstep(0.0, px * 1.5, abs(fl))) * step(0.155, o.y);
+            let ak = min(fw / 0.102, 1.2); let aq = (o - vec2<f32>(0.0, 0.155)) / ak;
+            let av = av_input(aq, px / ak); c = mix(c, av.rgb, av.a);
+            c = av_plugs(c, aq, px / ak);
         }
     }
     return c;

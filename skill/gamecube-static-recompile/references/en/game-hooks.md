@@ -22,6 +22,9 @@ For things the game does not offer: skipping intros, saving anywhere, disc chang
 
 - **Intro:** the game listed the movie in a table as "cannot be skipped". Button presses therefore did nothing; calling the game's
   own abort function once the movie ran did.
+- **Centred movies:** the game draws movies 512 lines tall but outputs only 464. The hook sets the height of the movie object to 464/512
+  every frame. How we got there: `GC_DRAWLOG` showed position and vertex format of the movie quad, a search for exactly that `GXBegin` in
+  the code found the drawing routine, and its callers led to the place where the game sets position and size.
 - **Save anywhere:** the save manager is triggered as it is at a save point. The save held the exact position but also needed the
   number of a save point, otherwise the list name and the environment were missing after loading.
 - **Locks:** allow it only while the "explore" mode is active, controls are free and there is no letterbox, for one full second.

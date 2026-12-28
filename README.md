@@ -12,9 +12,9 @@ own runtime replaces the console hardware. It grew out of the finished port of "
 | Path | Purpose |
 |---|---|
 | `skill/gamecube-static-recompile/SKILL.md` | Guide for Claude Code: milestones, checks, symptoms and causes ([German](skill/gamecube-static-recompile/SKILL.de.md)) |
-| `skill/…/references/en`, `…/de` | Findings by topic: translator, runtime, graphics and audio, testing and performance, hooking into the game |
+| `skill/…/references/en`, `…/de` | Findings by topic: translator, runtime, graphics and audio, testing and performance, hooking into the game, the finished app |
 | `skill/…/neues_projekt.sh` | creates a new project from an ISO |
-| `skill/…/vorlage/` | template: runtime, F1 menu, picture filters, test programs and scripts |
+| `skill/…/vorlage/` | template: runtime, menu (F1 or Select), picture filters, test programs and scripts |
 
 ## Starting a new game
 
@@ -24,6 +24,7 @@ Requires Xcode command line tools, CMake, Rust, Python 3 and internet access (gc
     cd ~/projects/MyGame
     sh scripts/build.sh
     sh scripts/run.sh ~/isos/MyGame.iso
+    sh scripts/make_app.sh       # app for double-clicking; needs only the ISO from then on
 
 The last number in the first line is the number of discs. Keep the project on a local drive, because the build creates a very large
 number of files.

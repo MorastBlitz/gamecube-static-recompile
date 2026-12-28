@@ -24,6 +24,7 @@ incremental = true
 minifb = "0.29.1"
 rayon = "1"
 wgpu = "22"
+objc = "0.2"        # AVFoundation für die Startanimation; kommt schon mit metal
 metal = "0.29.0"   # dieselbe Version wie wgpu-hal
 pollster = "0.3"
 gilrs = "0.11"

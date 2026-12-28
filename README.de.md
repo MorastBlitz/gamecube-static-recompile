@@ -12,9 +12,9 @@ Baukasten, um ein GameCube-Spiel als natives Programm für Apple Silicon zu baue
 | Pfad | Zweck |
 |---|---|
 | `skill/gamecube-static-recompile/SKILL.md` | Anleitung für Claude Code: Etappen, Prüfungen, Symptome und Ursachen ([deutsch](skill/gamecube-static-recompile/SKILL.de.md)) |
-| `skill/…/references/de`, `…/en` | Erkenntnisse nach Themen: Übersetzer, Laufzeit, Grafik und Ton, Testen und Leistung, Eingriffe ins Spiel |
+| `skill/…/references/de`, `…/en` | Erkenntnisse nach Themen: Übersetzer, Laufzeit, Grafik und Ton, Testen und Leistung, Eingriffe ins Spiel, fertige App |
 | `skill/…/neues_projekt.sh` | legt aus einem ISO ein neues Projekt an |
-| `skill/…/vorlage/` | Laufzeit, F1-Menü, Bildfilter, Prüfprogramme und Skripte |
+| `skill/…/vorlage/` | Laufzeit, Menü (F1 oder Select), Bildfilter, Prüfprogramme und Skripte |
 
 ## Neues Spiel beginnen
 
@@ -24,6 +24,7 @@ Benötigt: Xcode-Werkzeuge, CMake, Rust, Python 3, Internet (gcrecomp wird gelad
     cd ~/Projekte/MeinSpiel
     sh scripts/build.sh
     sh scripts/run.sh ~/ISOs/MeinSpiel.iso
+    sh scripts/make_app.sh       # App für den Doppelklick; braucht danach nur noch das ISO
 
 Die letzte Zahl der ersten Zeile ist die Anzahl der Discs. Das Projekt gehört auf ein lokales Laufwerk, denn der Bau erzeugt sehr
 viele Dateien.

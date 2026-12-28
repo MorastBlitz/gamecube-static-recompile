@@ -43,6 +43,7 @@ Eine Etappe erst beginnen, wenn die Prüfung der vorigen bestanden ist.
 | 7 | Speichern | speichern, neu starten, laden, weiterspielen | [laufzeit.md](references/de/laufzeit.md) |
 | 8 | Tempo | im echten Fenster in einer schweren Szene gemessen | [testen-leistung.md](references/de/testen-leistung.md) |
 | 9 | Extras | Menü, Filter, Vorspann überspringen, Eingriffe ins Spiel | [spiel-eingriffe.md](references/de/spiel-eingriffe.md) |
+| 10 | Fertige App | startet per Doppelklick nur mit den ISOs, wiederholtes Beenden im laufenden Spiel hinterlässt keinen Absturzbericht | [fertige-app.md](references/de/fertige-app.md) |
 
 ## Symptom → Ursache
 
@@ -60,7 +61,10 @@ Eine Etappe erst beginnen, wenn die Prüfung der vorigen bestanden ist.
 | Balken oder alter Text in Menüs | Textur-Cache prüft zu wenige Bytes einer veränderlichen Textur |
 | Tonhöhe falsch | AI-DMA läuft mit 32 kHz, nicht 48 kHz (AICR Bit 6) |
 | Brummen bei Surround | unbekanntes AX-Kommando bricht die Liste ab (0x10, 0x13 Pro Logic II) |
+| Filme sitzen zu tief, unten abgeschnitten | das Spiel zeichnet sie höher (512 Zeilen), als es ausgibt (464) |
 | Ruckeln trotz 60 FPS | eigener Begrenzer arbeitet gegen den Bildschirm; nach dem Bildschirmtakt richten |
+| Absturz beim Beenden, nur manchmal | `exit()` räumt Daten ab, die der Gast-Thread noch benutzt |
+| Spielstand nach dem Wiederherstellen beschädigt | Kartendatei überschrieben, während das Spiel sie offen hatte |
 
 ## Häufige Fehler
 
@@ -69,3 +73,4 @@ Eine Etappe erst beginnen, wenn die Prüfung der vorigen bestanden ist.
 - **Einer FPS-Anzeige glauben.** Sie zählt womöglich Ausgaben. Bildabstände ansehen.
 - **Tasten blind per Skript drücken.** Ladezeiten verschieben sich, die Taste landet im falschen Menü und überschreibt einen Spielstand.
 - **Nach dem Protokoll fertig melden.** Das Bild ansehen.
+- **„Tritt nicht auf“ für behoben halten.** Einen Wettlauf erst mit verlängertem Zeitfenster sicher auslösen, dann beheben.

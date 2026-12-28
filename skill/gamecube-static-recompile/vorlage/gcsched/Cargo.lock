@@ -489,6 +489,7 @@ dependencies = [
  "libc",
  "metal",
  "minifb",
+ "objc",
  "png",
  "pollster",
  "raw-window-handle",
