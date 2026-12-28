@@ -1,0 +1,1360 @@
+diff --git a/include/gcrecomp/ppc.h b/include/gcrecomp/ppc.h
+index b79fc16..93a9ebd 100644
+--- a/include/gcrecomp/ppc.h
++++ b/include/gcrecomp/ppc.h
+@@ -111,7 +111,7 @@ enum class PPCInsnType {
+     // Load/Store Float
+     LFS, LFSU, LFSX, LFSUX,
+     LFD, LFDU, LFDX, LFDUX,
+-    STFS, STFSU, STFSX, STFSUX,
++    STFS, STFSU, STFSX, STFSUX, STFIWX,
+     STFD, STFDU, STFDX, STFDUX,
+ 
+     // Branch
+diff --git a/include/gcrecomp/ppc_helpers.h b/include/gcrecomp/ppc_helpers.h
+index ab7d5b1..5cf8ec5 100644
+--- a/include/gcrecomp/ppc_helpers.h
++++ b/include/gcrecomp/ppc_helpers.h
+@@ -49,34 +49,12 @@ inline uint32_t PPC_ROTL32(uint32_t val, uint32_t shift) {
+     return (val << shift) | (val >> (32 - shift));
+ }
+ 
++// Zeitbasis der Gekko-CPU (40,5 MHz); kommt aus dem Scheduler (gcsched/src/lib.rs), der sie in Testläufen beschleunigen kann
++extern "C" uint64_t gcs_timebase();
+ // Read Time Base Lower (mftb / mftbl) - SPR 268
+-inline uint32_t PPC_MFTBL() {
+-#ifdef _WIN32
+-    uint64_t counter = __rdtsc();
+-    return static_cast<uint32_t>(counter);
+-#elif defined(__GNUC__) || defined(__clang__)
+-    struct timespec ts;
+-    clock_gettime(CLOCK_MONOTONIC, &ts);
+-    return static_cast<uint32_t>(ts.tv_sec * 40500000ULL + ts.tv_nsec / 25);
+-#else
+-    return 0;
+-#endif
+-}
+-
++inline uint32_t PPC_MFTBL() { return static_cast<uint32_t>(gcs_timebase()); }
+ // Read Time Base Upper (mftbu) - SPR 269
+-inline uint32_t PPC_MFTBU() {
+-#ifdef _WIN32
+-    uint64_t counter = __rdtsc();
+-    return static_cast<uint32_t>(counter >> 32);
+-#elif defined(__GNUC__) || defined(__clang__)
+-    struct timespec ts;
+-    clock_gettime(CLOCK_MONOTONIC, &ts);
+-    uint64_t ticks = ts.tv_sec * 40500000ULL + ts.tv_nsec / 25;
+-    return static_cast<uint32_t>(ticks >> 32);
+-#else
+-    return 0;
+-#endif
+-}
++inline uint32_t PPC_MFTBU() { return static_cast<uint32_t>(gcs_timebase() >> 32); }
+ 
+ // =============================================================================
+ // PSQ (Paired Singles Quantized) Load/Store Helpers
+@@ -155,3 +133,85 @@ inline void psq_store_pair(gcrecomp::Memory& mem, float v0, float v1, uint32_t a
+         default: break;
+     }
+ }
++
++// =============================================================================
++// Korrigierte FP-/PS-Helfer (Semantik nach PowerPC/Gekko-Spezifikation)
++// =============================================================================
++#include <cmath>
++#include <cstdint>
++
++// Mantisse kürzen statt runden (Verhalten von stfs/psq_st mit Float-Format auf der Hardware).
++inline uint32_t ppc_single_bits(double d) {
++    uint64_t x; memcpy(&x, &d, 8);
++    uint32_t exp = (uint32_t)((x >> 52) & 0x7ff);
++    if (exp > 896 || (x & ~0x8000000000000000ull) == 0)
++        return (uint32_t)(((x >> 32) & 0xc0000000u) | ((x >> 29) & 0x3fffffffu));
++    if (exp >= 874) {  // Denormalzahl in Einzelgenauigkeit
++        uint32_t t = (uint32_t)(0x80000000u | ((x & 0x000FFFFFFFFFFFFFull) >> 21));
++        t = t >> (905 - exp);
++        return t | (uint32_t)((x >> 32) & 0x80000000u);
++    }
++    return (uint32_t)((x >> 32) & 0x80000000u);
++}
++
++// fctiw/fctiwz: Ergebnis im unteren Wort, oberes Wort wie auf der Hardware.
++inline uint64_t ppc_fctiw(double d, bool trunc) {
++    int32_t v;
++    if (std::isnan(d)) v = INT32_MIN;
++    else {
++        double r = trunc ? std::trunc(d) : std::nearbyint(d);
++        if (r >= 2147483648.0) v = INT32_MAX;
++        else if (r < -2147483648.0) v = INT32_MIN;
++        else v = (int32_t)r;
++    }
++    return 0xFFF8000000000000ull | (uint32_t)v;
++}
++
++inline float ps_madd_f(float a, float c, float b) { return (float)((double)a * (double)c + (double)b); }
++inline float ps_msub_f(float a, float c, float b) { return (float)((double)a * (double)c - (double)b); }
++
++inline int psq_scale(uint32_t s6) { s6 &= 0x3F; return s6 >= 32 ? (int)s6 - 64 : (int)s6; }
++
++// Quantisiertes Laden: Typen 0=float, 4=u8, 5=u16, 6=s8, 7=s16; Skalierung ist 6 Bit mit Vorzeichen.
++inline void psq_load(gcrecomp::PPCContext* c, gcrecomp::Memory& m, int rd, uint32_t addr, bool w, uint32_t gqr) {
++    uint32_t type = (gqr >> 16) & 7;
++    int sc = psq_scale(gqr >> 24);
++    auto rd1 = [&](uint32_t a, float& out) {
++        switch (type) {
++            case 4: out = ldexpf((float)m.read8(a), -sc); return 1;
++            case 5: out = ldexpf((float)m.read16(a), -sc); return 2;
++            case 6: out = ldexpf((float)(int8_t)m.read8(a), -sc); return 1;
++            case 7: out = ldexpf((float)(int16_t)m.read16(a), -sc); return 2;
++            default: { uint32_t raw = m.read32(a); memcpy(&out, &raw, 4); return 4; }
++        }
++    };
++    float v0, v1 = 1.0f;
++    int n = rd1(addr, v0);
++    if (!w) rd1(addr + n, v1);
++    c->f[rd] = (double)v0;
++    c->ps[rd][1] = v1;
++}
++
++inline int32_t psq_clampi(float x, int32_t lo, int32_t hi) {
++    if (x != x) return lo;  // NaN
++    if (x <= (float)lo) return lo;
++    if (x >= (float)hi) return hi;
++    return (int32_t)x;
++}
++
++inline void psq_store(gcrecomp::PPCContext* c, gcrecomp::Memory& m, int rs, uint32_t addr, bool w, uint32_t gqr) {
++    uint32_t type = gqr & 7;
++    int sc = psq_scale(gqr >> 8);
++    float v[2] = { (float)c->f[rs], c->ps[rs][1] };
++    int cnt = w ? 1 : 2;
++    uint32_t a = addr;
++    for (int i = 0; i < cnt; i++) {
++        switch (type) {
++            case 4: m.write8(a, (uint8_t)psq_clampi(ldexpf(v[i], sc), 0, 255)); a += 1; break;
++            case 5: m.write16(a, (uint16_t)psq_clampi(ldexpf(v[i], sc), 0, 65535)); a += 2; break;
++            case 6: m.write8(a, (uint8_t)(int8_t)psq_clampi(ldexpf(v[i], sc), -128, 127)); a += 1; break;
++            case 7: m.write16(a, (uint16_t)(int16_t)psq_clampi(ldexpf(v[i], sc), -32768, 32767)); a += 2; break;
++            default: { uint32_t raw; memcpy(&raw, &v[i], 4); m.write32(a, raw); a += 4; break; }
++        }
++    }
++}
+diff --git a/include/gcrecomp/ppc_to_c.h b/include/gcrecomp/ppc_to_c.h
+index 4306de7..e5bfd89 100644
+--- a/include/gcrecomp/ppc_to_c.h
++++ b/include/gcrecomp/ppc_to_c.h
+@@ -32,6 +32,7 @@ public:
+     void emit(const char* fmt, ...);
+     void emit_raw(const char* fmt, ...);
+     void emit_insn(const PPCInsn& insn);
++    void emit_insn_core(const PPCInsn& insn);
+ 
+     // Resolve a branch-target address to its declared function name
+     // (uses func_map when available; falls back to "func_XXXXXXXX").
+diff --git a/include/gcrecomp/runtime.h b/include/gcrecomp/runtime.h
+index 79986b8..33812e6 100644
+--- a/include/gcrecomp/runtime.h
++++ b/include/gcrecomp/runtime.h
+@@ -64,7 +64,7 @@ struct GameConfig {
+     // Initial arena bounds. The game's OSInit will adjust these after DOL loading.
+     // These defaults cover a typical GameCube layout; override per-game/platform.
+     uint32_t arena_lo = 0x80400000;
+-    uint32_t arena_hi = 0x81700000;
++    uint32_t arena_hi = 0x817E0000;
+ };
+ 
+ // =============================================================================
+@@ -118,6 +118,7 @@ struct alignas(16) PPCContext {
+ 
+     // Count Register -- used as a loop counter (bdnz) or indirect branch target (bctr)
+     uint32_t ctr;
++    uint32_t srr0 = 0, srr1 = 0;
+ 
+     // Fixed-Point Exception Register
+     // Bit 31: SO (Summary Overflow, sticky)
+@@ -141,6 +142,14 @@ struct alignas(16) PPCContext {
+     // the recompilation runtime.
+     uint32_t pc;
+ 
++    // ps0 teilt sich den Speicher mit dem FPR (wie auf der Gekko-Hardware): Zugriff als float.
++    struct Ps0Ref {
++        double& d;
++        operator float() const { return (float)d; }
++        Ps0Ref& operator=(float v) { d = (double)v; return *this; }
++    };
++    Ps0Ref ps0(int i) { return Ps0Ref{f[i]}; }
++
+     // ---- Helpers ----------------------------------------------------------
+ 
+     // Get a 4-bit CR field (field 0 = bits 28-31, field 7 = bits 0-3)
+@@ -243,17 +252,25 @@ struct Memory {
+     const uint8_t* translate(uint32_t addr) const;
+ 
+     // Big-endian read accessors (match GameCube memory byte order)
+-    uint8_t  read8(uint32_t addr) const;
+-    uint16_t read16(uint32_t addr) const;
+-    uint32_t read32(uint32_t addr) const;
++    uint8_t  read8_slow(uint32_t addr) const;
++    uint16_t read16_slow(uint32_t addr) const;
++    uint32_t read32_slow(uint32_t addr) const;
++    void write8_slow(uint32_t addr, uint8_t val);
++    void write16_slow(uint32_t addr, uint16_t val);
++    void write32_slow(uint32_t addr, uint32_t val);
++    // Inline-Fast-Path fuer Haupt-RAM (0x80000000..); alles andere (HW-Register, MMU) im Slow-Path.
++    inline uint8_t read8(uint32_t addr) const { uint32_t o = addr - MAIN_RAM_BASE; if (__builtin_expect(o < ram_size, 1)) return ram[o]; return read8_slow(addr); }
++    inline uint16_t read16(uint32_t addr) const { uint32_t o = addr - MAIN_RAM_BASE; if (__builtin_expect(o < ram_size - 1, 1)) { uint16_t v; __builtin_memcpy(&v, ram + o, 2); return __builtin_bswap16(v); } return read16_slow(addr); }
++    inline uint32_t read32(uint32_t addr) const { uint32_t o = addr - MAIN_RAM_BASE; if (__builtin_expect(o < ram_size - 3, 1)) { uint32_t v; __builtin_memcpy(&v, ram + o, 4); return __builtin_bswap32(v); } return read32_slow(addr); }
++    inline void write8(uint32_t addr, uint8_t val) { uint32_t o = addr - MAIN_RAM_BASE; if (__builtin_expect(o < ram_size, 1)) { ram[o] = val; return; } write8_slow(addr, val); }
++    inline void write16(uint32_t addr, uint16_t val) { uint32_t o = addr - MAIN_RAM_BASE; if (__builtin_expect(o < ram_size - 1, 1)) { uint16_t v = __builtin_bswap16(val); __builtin_memcpy(ram + o, &v, 2); return; } write16_slow(addr, val); }
++    inline void write32(uint32_t addr, uint32_t val) { uint32_t o = addr - MAIN_RAM_BASE; if (__builtin_expect(o < ram_size - 3, 1)) { uint32_t v = __builtin_bswap32(val); __builtin_memcpy(ram + o, &v, 4); return; } write32_slow(addr, val); }
++    uint8_t  read8_unused() const { return 0; }
+     uint64_t read64(uint32_t addr) const;
+     float    readf32(uint32_t addr) const;
+     double   readf64(uint32_t addr) const;
+ 
+     // Big-endian write accessors
+-    void write8(uint32_t addr, uint8_t val);
+-    void write16(uint32_t addr, uint16_t val);
+-    void write32(uint32_t addr, uint32_t val);
+     void write64(uint32_t addr, uint64_t val);
+     void writef32(uint32_t addr, float val);
+     void writef64(uint32_t addr, double val);
+@@ -302,6 +319,19 @@ uint64_t last_dispatch(uint32_t* addr, uint32_t* lr);
+ // function table used throughout the recompilation. They are initialized
+ // by runtime_init() and torn down by runtime_shutdown().
+ // =============================================================================
++// Optionale Hardware-Geräte (z. B. DSP): Hook liefert true, wenn der Zugriff behandelt wurde.
++struct HwHooks {
++    bool (*r16)(uint32_t addr, uint16_t* out) = nullptr;
++    bool (*w8)(uint32_t addr, uint8_t val) = nullptr;
++    bool (*w16)(uint32_t addr, uint16_t val) = nullptr;
++    bool (*r32)(uint32_t addr, uint32_t* out) = nullptr;
++    bool (*w32)(uint32_t addr, uint32_t val) = nullptr;
++};
++extern HwHooks g_hw_hooks;
++// Asynchrone Interrupts: Geräte setzen g_irq_flag; recompilierte Schleifen rufen irq_poll().
++extern volatile uint32_t g_irq_flag;
++extern void (*g_irq_poll_cb)(PPCContext*, Memory*);
++void irq_poll(PPCContext* ctx, Memory* mem);
+ extern PPCContext g_ctx;
+ extern Memory     g_mem;
+ extern FuncTable  g_func_table;
+@@ -382,6 +412,13 @@ bool mount_disc_image(const char* iso_path, Memory* mem);
+ // Used internally by DVD HLE functions. Returns bytes read (0 on failure).
+ size_t disc_read(uint32_t disc_offset, void* dst, size_t length);
+ 
++// Software-MMU (Hash-Seitentabelle) für virtuelle Adressen außerhalb von RAM/BAT (z. B. das VM-System des Spiels)
++extern uint32_t g_sdr1;
++extern uint32_t g_dma_u, g_dma_l;
++void gc_lc_dma(Memory* mem, uint32_t u, uint32_t l);
++extern uint32_t g_sr[16];
++extern bool (*g_dsi_cb)(uint32_t addr);   // Seitenfehler-Behandlung (ruft den Gast-Handler)
++
+ // Check if a disc image is currently mounted.
+ bool is_disc_mounted();
+ 
+diff --git a/src/os/os_funcs.cpp b/src/os/os_funcs.cpp
+index 6b3612e..7889592 100644
+--- a/src/os/os_funcs.cpp
++++ b/src/os/os_funcs.cpp
+@@ -749,7 +749,7 @@ bool mount_disc_image(const char* iso_path, Memory* mem) {
+     }
+ 
+     // Place FST near top of emulated RAM (below arena end)
+-    g_fst_ram_addr = 0x81600000;
++    g_fst_ram_addr = 0x817E0000;  // oberhalb ArenaHi, damit der Heap die FST nicht überschreibt
+     uint8_t* fst_dst = mem->translate(g_fst_ram_addr);
+     memcpy(fst_dst, fst_data.data(), fst_size);
+ 
+@@ -924,6 +924,14 @@ void init_low_memory(Memory* mem, const GameConfig& config) {
+     mem->write32(hw::OS_BOOT_MAGIC, 0x0D15EA5E);
+     mem->write32(hw::OS_BOOT_VERSION, 1);
+ 
++    // TV-Format (OS-Global 0x800000CC): PAL-Disc (Regionszeichen D/P/F/S/I/U/X/Y/Z) -> 1, sonst NTSC.
++    {
++        char r = config.game_id[3];
++        bool pal = (r == 'D' || r == 'P' || r == 'F' || r == 'S' || r == 'I' || r == 'U' || r == 'X' || r == 'Y' || r == 'Z');
++        mem->write32(0x800000CC, pal ? 1 : 0);
++        printf("[VI] TV-Format: %s\n", pal ? "PAL" : "NTSC");
++    }
++
+     // RAM end address
+     mem->write32(hw::OS_DEBUG_MONITOR, hw::MEM1_BASE + config.ram_size);
+     mem->write32(hw::OS_DEBUG_FLAG, 0);
+@@ -983,7 +991,15 @@ static void vi_init(PPCContext* ctx, Memory* mem) {
+ }
+ 
+ static void vi_configure(PPCContext* ctx, Memory* mem) {
+-    printf("[VI] VIConfigure\n");
++    uint32_t o = ctx->r[3]; printf("[VI] VIConfigure lr=%08X\n", ctx->lr);
++    uint32_t w[8]; for (int i = 0; i < 8; i++) w[i] = mem->read32(o + i * 4);
++    printf("[VI] VIConfigure rmode=%08X: tv=%u fbW=%u efbH=%u xfbH=%u viXO=%u viYO=%u viW=%u viH=%u xfbmode=%u\n", o, w[0],
++           w[1] >> 16, w[1] & 0xFFFF, w[2] >> 16, w[2] & 0xFFFF, w[3] >> 16, w[3] & 0xFFFF, w[4] >> 16, w[5]);
++    for (int k = -4; k <= 4; k++) {
++        uint32_t q = o + k * 0x3C; uint32_t a = mem->read32(q), b = mem->read32(q + 4), c = mem->read32(q + 8), d = mem->read32(q + 12), e = mem->read32(q + 16);
++        printf("[VI]   rmode[%+d] @%08X tv=%u fbW=%u efbH=%u xfbH=%u viXO=%u viYO=%u viW=%u viH=%u\n", k, q, a, b >> 16, b & 0xFFFF, c >> 16, c & 0xFFFF, d >> 16, d & 0xFFFF, e >> 16, e & 0xFFFF);
++    }
++    fflush(stdout);
+ }
+ 
+ static void vi_set_next_framebuffer(PPCContext* ctx, Memory* mem) {
+@@ -1012,7 +1028,7 @@ static void vi_get_retrace_count(PPCContext* ctx, Memory* mem) {
+ }
+ 
+ static void vi_get_tv_format(PPCContext* ctx, Memory* mem) {
+-    ctx->r[3] = 0; // NTSC
++    ctx->r[3] = mem->read32(0x800000CC); printf("[VI] VIGetTvFormat -> %u\n", ctx->r[3]); fflush(stdout);
+ }
+ 
+ static void vi_get_dtv_status(PPCContext* ctx, Memory* mem) {
+diff --git a/src/runtime/memory.cpp b/src/runtime/memory.cpp
+index d6a2ba7..46c8e70 100644
+--- a/src/runtime/memory.cpp
++++ b/src/runtime/memory.cpp
+@@ -1,3 +1,5 @@
++#include <csignal>
++#include <ctime>
+ // =============================================================================
+ // Memory System Implementation
+ //
+@@ -52,24 +54,48 @@ void Memory::shutdown() {
+     }
+ }
+ 
+-uint8_t* Memory::translate(uint32_t addr) {
+-    // Heartbeat: prove the recompiled CPU is making forward progress.
+-    // Fires every 16M memory ops (~once per second for typical code).
+-    static uint64_t op_count = 0;
+-    if ((++op_count & 0xFFFFFF) == 0) {
+-        printf("[HB] %llu mem ops, last addr 0x%08X\n",
+-               (unsigned long long)op_count, addr);
+-        fflush(stdout);
++uint32_t g_sdr1 = 0;
++uint8_t g_lc[16384];   // Locked Cache (0xE0000000..0xE0003FFF)
++uint32_t g_dma_u = 0, g_dma_l = 0;
++void gc_lc_dma(Memory* mem, uint32_t u, uint32_t l) {
++    uint32_t blocks = ((u & 0x1F) << 2) | ((l >> 2) & 3);
++    if (blocks == 0) blocks = 128;
++    uint32_t memaddr = u & 0xFFFFFFE0u, lcaddr = (l & 0xFFFFFFE0u) & 0x3FFF;
++    if (memaddr < 0x80000000u) memaddr |= 0x80000000u;
++    uint32_t len = blocks * 32;
++    if (lcaddr + len > sizeof(g_lc)) len = sizeof(g_lc) - lcaddr;
++    uint8_t* host = mem->translate(memaddr);
++    if (l & 0x10) memcpy(g_lc + lcaddr, host, len); else memcpy(host, g_lc + lcaddr, len);
++}
++uint32_t g_sr[16] = {};
++bool (*g_dsi_cb)(uint32_t addr) = nullptr;
++
++// Hash-Seitentabelle durchsuchen (PowerPC 32 Bit). Liefert physische Adresse oder ~0u.
++static uint32_t htab_lookup(uint8_t* ram, uint32_t ram_size, uint32_t ea) {
++    uint32_t vsid = g_sr[ea >> 28] & 0xFFFFFF;
++    uint32_t pidx = (ea >> 12) & 0xFFFF;
++    uint32_t api = (ea >> 22) & 0x3F;
++    uint32_t hash = (vsid & 0x7FFFF) ^ pidx;
++    for (int h = 0; h < 2; h++) {
++        uint32_t hh = h ? (~hash & 0x7FFFF) : hash;
++        uint32_t pteg = (g_sdr1 & 0xFFFF0000u) | ((((hh >> 10) & (g_sdr1 & 0x1FF))) << 16) | ((hh & 0x3FF) << 6);
++        if (pteg + 64 > ram_size) continue;
++        for (int i = 0; i < 8; i++) {
++            uint8_t* p = ram + pteg + i * 8;
++            uint32_t w0 = (p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
++            uint32_t w1 = (p[4] << 24) | (p[5] << 16) | (p[6] << 8) | p[7];
++            if (!(w0 & 0x80000000u)) continue;
++            if (((w0 >> 6) & 1) != (uint32_t)h) continue;
++            if (((w0 >> 7) & 0xFFFFFF) != vsid || (w0 & 0x3F) != api) continue;
++            // R (Referenced) und C (Changed) setzen. Wir kennen Lese/Schreib nicht -> immer beides (sicher: Seite gilt als schmutzig)
++            if ((w1 & 0x180) != 0x180) { w1 |= 0x180; p[4] = w1 >> 24; p[5] = w1 >> 16; p[6] = w1 >> 8; p[7] = w1; }
++            return (w1 & 0xFFFFF000u) | (ea & 0xFFF);
++        }
+     }
++    return ~0u;
++}
+ 
+-    // Interrupt delivery: poll the periodic scheduler every 256K ops.
+-    // The scheduler returns early unless its deadline has elapsed, so this
+-    // is cheap on the steady-state path. We pass &g_ctx because we don't
+-    // have access to the current ctx here — the recompiled code uses
+-    // g_ctx directly (see recomp_common.h's using-declarations).
+-    if ((op_count & 0x3FFFF) == 0) {
+-        g_interrupts.tick(&g_ctx, this);
+-    }
++uint8_t* Memory::translate(uint32_t addr) {
+     // Cached region: 0x80000000 - 0x80000000+ram_size
+     if (addr >= MAIN_RAM_BASE && addr < ram_end) {
+         return ram + (addr - MAIN_RAM_BASE);
+@@ -82,15 +108,30 @@ uint8_t* Memory::translate(uint32_t addr) {
+     if (addr < ram_size) {
+         return ram + addr;
+     }
++    if (addr >= 0xE0000000u && addr < 0xE0004000u) return g_lc + (addr - 0xE0000000u);
+     // Hardware registers: 0xCC000000 - 0xCC00FFFF
+     if (addr >= HW_REG_BASE && addr < HW_REG_BASE + HW_REG_SIZE) {
+         return hw_regs + (addr - HW_REG_BASE);
+     }
++    // Virtuelle Adresse über die Seitentabelle (Software-MMU)
++    if (g_sdr1) {
++        for (int attempt = 0; attempt < 3; attempt++) {
++            uint32_t phys = htab_lookup(ram, ram_size, addr);
++            if (phys != ~0u && phys < ram_size) return ram + phys;
++            if (!g_dsi_cb || !g_dsi_cb(addr)) break;   // Seitenfehler: Gast-Handler lädt die Seite
++        }
++    }
+     // Out of range - rate-limit warnings
+     static uint32_t bad_count = 0;
++    if (getenv("GC_TRAP_BAD") && addr >= (uint32_t)strtoul(getenv("GC_TRAP_BAD"), nullptr, 16)) raise(SIGSTOP);
+     if (bad_count < 10) {
+         bad_count++;
+-        fprintf(stderr, "[Memory] Bad address: 0x%08X (occurrence #%u)\n", addr, bad_count);
++        fprintf(stderr, "[Memory] Bad address: 0x%08X (occurrence #%u) sdr1=%08X sr7=%08X\n", addr, bad_count, g_sdr1, g_sr[7]);
++        if (bad_count == 1 && getenv("GC_DUMP")) {
++            auto rd = [&](uint32_t a) { return __builtin_bswap32(*(uint32_t*)(ram + (a & 0x01FFFFFF))); };
++            for (const char* t = getenv("GC_DUMP"); *t;) { char* e; uint32_t a = strtoul(t, &e, 16); if (e == t) break; t = (*e == ',') ? e + 1 : e;
++                fprintf(stderr, "  [%08X]:", a); for (int i = 0; i < 8; i++) fprintf(stderr, " %08X", rd(a + i * 4)); fprintf(stderr, "\n"); }
++        }
+     }
+     return ram; // Don't crash, return base (will produce wrong results but won't segfault)
+ }
+@@ -100,11 +141,19 @@ const uint8_t* Memory::translate(uint32_t addr) const {
+ }
+ 
+ // Big-endian reads (GameCube byte order)
+-uint8_t Memory::read8(uint32_t addr) const {
++HwHooks g_hw_hooks;
++volatile uint32_t g_irq_flag = 0;
++void (*g_irq_poll_cb)(PPCContext*, Memory*) = nullptr;
++void irq_poll(PPCContext* ctx, Memory* mem) { if (g_irq_poll_cb) g_irq_poll_cb(ctx, mem); }
++
++uint8_t Memory::read8_slow(uint32_t addr) const {
+     return *translate(addr);
+ }
+ 
+-uint16_t Memory::read16(uint32_t addr) const {
++uint16_t Memory::read16_slow(uint32_t addr) const {
++    if (g_hw_hooks.r16 && addr >= HW_REG_BASE && addr < HW_REG_BASE + HW_REG_SIZE) {
++        uint16_t hv; if (g_hw_hooks.r16(addr, &hv)) return hv;
++    }
+     // Spin-detection: when a HW reg is read >100K times in a row from
+     // the same address, the game is polling for something. Print the
+     // value so we can identify which bits it expects to change.
+@@ -154,7 +203,10 @@ uint16_t Memory::read16(uint32_t addr) const {
+     return ((uint16_t)p[0] << 8) | p[1];
+ }
+ 
+-uint32_t Memory::read32(uint32_t addr) const {
++uint32_t Memory::read32_slow(uint32_t addr) const {
++    if (g_hw_hooks.r32 && addr >= HW_REG_BASE && addr < HW_REG_BASE + HW_REG_SIZE) {
++        uint32_t hv; if (g_hw_hooks.r32(addr, &hv)) return hv;
++    }
+     // HW register HLE for reads
+     if (addr >= HW_REG_BASE && addr < HW_REG_BASE + HW_REG_SIZE) {
+         static std::unordered_map<uint32_t, int> hw_read_count;
+@@ -172,6 +224,15 @@ uint32_t Memory::read32(uint32_t addr) const {
+             fflush(stdout);
+         }
+ 
++        // AI Sample-Zähler (AISCNT @ 0xCC006C08): zählt mit der DAC-Rate (48 kHz) aus der
++        // Host-Zeit; __AI_SRC_INIT misst damit das Verhältnis zur Timebase.
++        if (addr == 0xCC006C08) {
++            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
++            uint32_t samples = (uint32_t)(((uint64_t)ts.tv_sec * 48000ULL) + (uint64_t)ts.tv_nsec * 48ULL / 1000000ULL);
++            uint8_t* p = const_cast<uint8_t*>(hw_regs + (addr - HW_REG_BASE));
++            p[0] = samples >> 24; p[1] = samples >> 16; p[2] = samples >> 8; p[3] = samples;
++        }
++
+         // PI Interrupt Cause @ 0xCC003000: the OS spins reading this waiting
+         // for interrupts to fire (VI vblank, DI complete, etc.) and to then
+         // be cleared. We don't generate real interrupts and never call the
+@@ -359,12 +420,26 @@ static void hw_write16_hle(Memory* mem, uint32_t addr, uint16_t val) {
+ }
+ 
+ // Big-endian writes
+-void Memory::write8(uint32_t addr, uint8_t val) {
++static uint32_t g_watch = 0;
++static void watch_hit(const char* what, uint32_t addr, uint32_t val) {
++    if (!g_watch) return;
++    if (addr + 4 > g_watch && addr < g_watch + 4) {
++        auto pr = [](uint32_t b) { return b >= 0x20 && b < 0x7f; };
++        if (pr(val >> 24) && pr((val >> 16) & 0xFF) && pr((val >> 8) & 0xFF)) { fprintf(stderr, "[WATCH] %s @%08X = %08X\n", what, addr, val); raise(SIGSTOP); }
++    }
++}
++void gc_watch_init() { const char* e = getenv("GC_WATCH"); if (e) g_watch = (uint32_t)strtoul(e, nullptr, 16); }
++
++void Memory::write8_slow(uint32_t addr, uint8_t val) {
++    if (g_watch) watch_hit("w8", addr, val);
++    if (g_hw_hooks.w8 && addr >= HW_REG_BASE && addr < HW_REG_BASE + HW_REG_SIZE && g_hw_hooks.w8(addr, val)) return;
+     *translate(addr) = val;
+ }
+ 
+-void Memory::write16(uint32_t addr, uint16_t val) {
++void Memory::write16_slow(uint32_t addr, uint16_t val) {
++    if (g_watch) watch_hit("w16", addr, val);
+     if (addr >= HW_REG_BASE && addr < HW_REG_BASE + HW_REG_SIZE) {
++        if (g_hw_hooks.w16 && g_hw_hooks.w16(addr, val)) return;
+         hw_write16_hle(this, addr, val);
+         return;
+     }
+@@ -373,9 +448,11 @@ void Memory::write16(uint32_t addr, uint16_t val) {
+     p[1] = (uint8_t)val;
+ }
+ 
+-void Memory::write32(uint32_t addr, uint32_t val) {
++void Memory::write32_slow(uint32_t addr, uint32_t val) {
++    if (g_watch) watch_hit("w32", addr, val);
+     // Intercept HW register writes for HLE
+     if (addr >= HW_REG_BASE && addr < HW_REG_BASE + HW_REG_SIZE) {
++        if (g_hw_hooks.w32 && g_hw_hooks.w32(addr, val)) return;
+         hw_write32_hle(this, addr, val);
+         return;
+     }
+diff --git a/tools/recompiler/main.cpp b/tools/recompiler/main.cpp
+index ee8e593..3ba7c2a 100644
+--- a/tools/recompiler/main.cpp
++++ b/tools/recompiler/main.cpp
+@@ -307,7 +307,7 @@ int main(int argc, char** argv) {
+             fprintf(common, "using gcrecomp::Memory;\n");
+             fprintf(common, "using gcrecomp::FuncTable;\n");
+             fprintf(common, "using gcrecomp::g_mem;\n");
+-            fprintf(common, "using gcrecomp::g_func_table;\n\n");
++            fprintf(common, "using gcrecomp::g_func_table;\nusing gcrecomp::g_sdr1;\nusing gcrecomp::g_sr;\n\n");
+             fprintf(common, "// Memory access macros\n");
+             fprintf(common, "#define MEM_READ8(addr)         g_mem.read8(static_cast<uint32_t>(addr))\n");
+             fprintf(common, "#define MEM_READ16(addr)        g_mem.read16(static_cast<uint32_t>(addr))\n");
+@@ -321,6 +321,8 @@ int main(int argc, char** argv) {
+             fprintf(common, "#define MEM_WRITEF64(addr, val) g_mem.writef64(static_cast<uint32_t>(addr), static_cast<double>(val))\n\n");
+             fprintf(common, "// Indirect call macro\n");
+             fprintf(common, "#define CALL_INDIRECT(addr, ctx, mem) g_func_table.call(static_cast<uint32_t>(addr), ctx, mem)\n\n");
++            fprintf(common, "// Interrupt-Poll an Rückwärtssprüngen (Schleifen)\n");
++            fprintf(common, "#define IRQ_POLL() do { if (__builtin_expect(gcrecomp::g_irq_flag != 0, 0)) gcrecomp::irq_poll(ctx, mem); } while (0)\n\n");
+             if (trace) {
+                 fprintf(common, "// Function-entry trace (--trace was passed to gcrecomp_recompiler)\n");
+                 fprintf(common, "#define TRACE_ENTER(addr) gcrecomp::trace_enter(static_cast<uint32_t>(addr))\n\n");
+@@ -329,6 +331,8 @@ int main(int argc, char** argv) {
+                 fprintf(common, "#define TRACE_ENTER(addr) ((void)0)\n\n");
+             }
+             fprintf(common, "// PSQ wrapper macros (delegate to gcrecomp runtime helpers with g_mem)\n");
++            fprintf(common, "#define PSQ_LD(ctx, rd, addr, w, gqr)  psq_load(ctx, g_mem, rd, static_cast<uint32_t>(addr), w, gqr)\n");
++            fprintf(common, "#define PSQ_ST(ctx, rs, addr, w, gqr)  psq_store(ctx, g_mem, rs, static_cast<uint32_t>(addr), w, gqr)\n");
+             fprintf(common, "#define PSQ_LOAD_ONE(addr, gqr)              psq_load_one(g_mem, static_cast<uint32_t>(addr), gqr)\n");
+             fprintf(common, "#define PSQ_LOAD_PAIR(ps0, ps1, addr, gqr)   psq_load_pair(g_mem, ps0, ps1, static_cast<uint32_t>(addr), gqr)\n");
+             fprintf(common, "#define PSQ_STORE_ONE(val, addr, gqr)         psq_store_one(g_mem, val, static_cast<uint32_t>(addr), gqr)\n");
+@@ -402,6 +406,9 @@ int main(int argc, char** argv) {
+             fprintf(current_file, "void %s(PPCContext* ctx, Memory* mem) {\n",
+                     func.name.c_str());
+             if (trace) fprintf(current_file, "    TRACE_ENTER(0x%08Xu);\n", addr);
++            // Einstieg ist nicht der niedrigste Block (Tail-Call-Ziele davor): explizit anspringen
++            if (!func.block_addrs.empty() && func.block_addrs.front() != addr)
++                fprintf(current_file, "    goto label_%08X;\n", addr);
+ 
+             PPCToCEmitter emitter(current_file);
+             emitter.block_addrs = func.block_addrs;
+@@ -480,6 +487,9 @@ int main(int argc, char** argv) {
+             fprintf(cpp, "void %s(PPCContext* ctx, Memory* mem) {\n",
+                     func.name.c_str());
+             if (trace) fprintf(cpp, "    TRACE_ENTER(0x%08Xu);\n", addr);
++            // Einstieg ist nicht der niedrigste Block (Tail-Call-Ziele davor): explizit anspringen
++            if (!func.block_addrs.empty() && func.block_addrs.front() != addr)
++                fprintf(cpp, "    goto label_%08X;\n", addr);
+ 
+             PPCToCEmitter emitter(cpp);
+             emitter.block_addrs = func.block_addrs;
+diff --git a/tools/recompiler/ppc_disasm.cpp b/tools/recompiler/ppc_disasm.cpp
+index 2ad0a9a..4f11885 100644
+--- a/tools/recompiler/ppc_disasm.cpp
++++ b/tools/recompiler/ppc_disasm.cpp
+@@ -47,6 +47,16 @@ static PPCInsn decode_op4(uint32_t raw, uint32_t addr) {
+     uint32_t xo = PPC_XO(raw);
+     uint32_t xo5 = (raw >> 1) & 0x1F;
+ 
++    // Indizierte quantisierte Lade-/Speicherbefehle: xo5 = 6 (psq_lx/lux), 7 (psq_stx/stux)
++    if (xo5 == 6 || xo5 == 7) {
++        bool upd = (raw >> 6) & 1;
++        insn.psq_w = (raw >> 10) & 1; insn.psq_i = (raw >> 7) & 7;
++        insn.rs = insn.rd;
++        if (xo5 == 6) { insn.type = upd ? PPCInsnType::PSQ_LUX : PPCInsnType::PSQ_LX;  insn.mnemonic = upd ? "psq_lux" : "psq_lx"; }
++        else          { insn.type = upd ? PPCInsnType::PSQ_STUX : PPCInsnType::PSQ_STX; insn.mnemonic = upd ? "psq_stux" : "psq_stx"; }
++        return insn;
++    }
++
+     switch (xo) {
+         case 40:  insn.type = PPCInsnType::PS_NEG;     insn.mnemonic = "ps_neg"; return insn;
+         case 72:  insn.type = PPCInsnType::PS_MR;      insn.mnemonic = "ps_mr"; return insn;
+@@ -315,7 +325,7 @@ PPCInsn ppc_disasm(uint32_t raw, uint32_t address) {
+         case 449: insn.type = PPCInsnType::CROR;   insn.mnemonic = "cror"; break;
+         case 417: insn.type = PPCInsnType::CRORC;  insn.mnemonic = "crorc"; break;
+         case 193: insn.type = PPCInsnType::CRXOR;  insn.mnemonic = "crxor"; break;
+-        case 0:   insn.type = PPCInsnType::MCRF;   insn.mnemonic = "mcrf"; break;
++        case 0:   insn.type = PPCInsnType::MCRF;   insn.mnemonic = "mcrf"; insn.crfd = PPC_CRFD(raw); insn.crfs = PPC_CRFS(raw); break;
+         case 150: insn.type = PPCInsnType::ISYNC;  insn.mnemonic = "isync"; break;
+         case 50:  insn.type = PPCInsnType::RFI;    insn.mnemonic = "rfi"; break;
+         default:  insn.type = PPCInsnType::UNKNOWN; insn.mnemonic = "op19_???";
+@@ -339,8 +349,8 @@ PPCInsn ppc_disasm(uint32_t raw, uint32_t address) {
+         case 40:  insn.type = PPCInsnType::SUBF;   insn.mnemonic = "subf"; break;
+         case 8:   insn.type = PPCInsnType::SUBFC;  insn.mnemonic = "subfc"; break;
+         case 136: insn.type = PPCInsnType::SUBFE;  insn.mnemonic = "subfe"; break;
+-        case 232: insn.type = PPCInsnType::SUBFZE; insn.mnemonic = "subfze"; break;
+-        case 200: insn.type = PPCInsnType::SUBFME; insn.mnemonic = "subfme"; break;
++        case 232: insn.type = PPCInsnType::SUBFME; insn.mnemonic = "subfme"; break;
++        case 200: insn.type = PPCInsnType::SUBFZE; insn.mnemonic = "subfze"; break;
+         case 104: insn.type = PPCInsnType::NEG;    insn.mnemonic = "neg"; break;
+         case 235: insn.type = PPCInsnType::MULLW;  insn.mnemonic = "mullw"; break;
+         case 75:  insn.type = PPCInsnType::MULHW;  insn.mnemonic = "mulhw"; break;
+@@ -419,12 +429,14 @@ PPCInsn ppc_disasm(uint32_t raw, uint32_t address) {
+         case 978: insn.type = PPCInsnType::DCBZ_L; insn.mnemonic = "dcbz_l"; break;
+         case 470: insn.type = PPCInsnType::DCBI;   insn.mnemonic = "dcbi"; break;
+         // Segment register ops (supervisor, no-ops in recomp)
+-        case 210: insn.type = PPCInsnType::SYNC;   insn.mnemonic = "mtsrin"; break;
+-        case 595: insn.type = PPCInsnType::SYNC;   insn.mnemonic = "mfsrin"; break;
+-        case 242: insn.type = PPCInsnType::SYNC;   insn.mnemonic = "mfsr"; break;
++        case 210: insn.type = PPCInsnType::SYNC;   insn.mnemonic = "mtsr";   insn.rs = PPC_RS(raw); insn.uimm = (raw >> 16) & 0xF; break;
++        case 242: insn.type = PPCInsnType::SYNC;   insn.mnemonic = "mtsrin"; insn.rs = PPC_RS(raw); insn.rb = PPC_RB(raw); break;
++        case 595: insn.type = PPCInsnType::SYNC;   insn.mnemonic = "mfsr";   insn.rd = PPC_RS(raw); insn.uimm = (raw >> 16) & 0xF; break;
++        case 659: insn.type = PPCInsnType::SYNC;   insn.mnemonic = "mfsrin"; insn.rd = PPC_RS(raw); insn.rb = PPC_RB(raw); break;
+         case 371: insn.type = PPCInsnType::MFSPR;  insn.mnemonic = "mftb";
+                   insn.spr = PPC_SPR(raw); break;
+         case 4:   insn.type = PPCInsnType::TW;     insn.mnemonic = "tw"; break;
++        case 983: insn.type = PPCInsnType::STFIWX; insn.mnemonic = "stfiwx"; insn.rs = PPC_RS(raw); insn.ra = PPC_RA(raw); insn.rb = PPC_RB(raw); break;
+         default:  insn.type = PPCInsnType::UNKNOWN; insn.mnemonic = "op31_???";
+         }
+         break;
+diff --git a/tools/recompiler/ppc_to_c.cpp b/tools/recompiler/ppc_to_c.cpp
+index c604344..6dc4a20 100644
+--- a/tools/recompiler/ppc_to_c.cpp
++++ b/tools/recompiler/ppc_to_c.cpp
+@@ -55,7 +55,31 @@ namespace gcrecomp {
+         return buf;
+     }
+ 
++    #define POLL_IF_BACK ((insn.branch_target <= insn.address) ? "IRQ_POLL(); " : "")
++    // Record-Bit (Rc): CR0 aus dem Ergebnis setzen. Ziel ist rd (Arithmetik) bzw. ra (Logik/Schieben/Rotieren).
+     void PPCToCEmitter::emit_insn(const PPCInsn& insn) {
++        emit_insn_core(insn);
++        if (!insn.rc) return;
++        int dst = -1;
++        switch (insn.type) {
++        case PPCInsnType::ADD: case PPCInsnType::ADDC: case PPCInsnType::ADDE: case PPCInsnType::ADDME:
++        case PPCInsnType::ADDZE: case PPCInsnType::ADDIC: case PPCInsnType::SUBF: case PPCInsnType::SUBFC:
++        case PPCInsnType::SUBFE: case PPCInsnType::SUBFME: case PPCInsnType::SUBFZE: case PPCInsnType::NEG:
++        case PPCInsnType::MULLW: case PPCInsnType::MULHW: case PPCInsnType::MULHWU:
++        case PPCInsnType::DIVW: case PPCInsnType::DIVWU:
++            dst = insn.rd; break;
++        case PPCInsnType::AND: case PPCInsnType::ANDC: case PPCInsnType::OR: case PPCInsnType::ORC:
++        case PPCInsnType::XOR: case PPCInsnType::NAND: case PPCInsnType::NOR: case PPCInsnType::EQV:
++        case PPCInsnType::EXTSB: case PPCInsnType::EXTSH: case PPCInsnType::CNTLZW:
++        case PPCInsnType::SLW: case PPCInsnType::SRW: case PPCInsnType::SRAW: case PPCInsnType::SRAWI:
++        case PPCInsnType::RLWINM: case PPCInsnType::RLWIMI: case PPCInsnType::RLWNM:
++            dst = insn.ra; break;
++        default: break;
++        }
++        if (dst >= 0) emit("ctx->update_cr0((int32_t)ctx->r[%d]);", dst);
++    }
++
++    void PPCToCEmitter::emit_insn_core(const PPCInsn& insn) {
+         // Comment with original instruction
+         emit("// 0x%08X: %s", insn.address, insn.mnemonic.c_str());
+ 
+@@ -77,7 +101,6 @@ namespace gcrecomp {
+ 
+         case PPCInsnType::ADD:
+             emit("ctx->r[%u] = ctx->r[%u] + ctx->r[%u];", insn.rd, insn.ra, insn.rb);
+-            if (insn.rc) emit("ctx->update_cr0((int32_t)ctx->r[%u]);", insn.rd);
+             break;
+ 
+         case PPCInsnType::ADDC:
+@@ -98,18 +121,15 @@ namespace gcrecomp {
+         case PPCInsnType::ADDME:
+             emit("{ uint64_t t = (uint64_t)ctx->r[%u] + (uint64_t)0xFFFFFFFF + ctx->xer_ca(); ctx->r[%u] = (uint32_t)t; ctx->set_xer_ca(t >> 32); }",
+                  insn.ra, insn.rd);
+-            if (insn.rc) emit("ctx->update_cr0((int32_t)ctx->r[%u]);", insn.rd);
+             break;
+ 
+         case PPCInsnType::ADDIC:
+             emit("{ uint64_t t = (uint64_t)ctx->r[%u] + (uint64_t)(uint32_t)%d; ctx->r[%u] = (uint32_t)t; ctx->set_xer_ca(t >> 32); }",
+                  insn.ra, insn.simm, insn.rd);
+-            if (insn.rc) emit("ctx->update_cr0((int32_t)ctx->r[%u]);", insn.rd);
+             break;
+ 
+         case PPCInsnType::SUBF:
+             emit("ctx->r[%u] = ctx->r[%u] - ctx->r[%u];", insn.rd, insn.rb, insn.ra);
+-            if (insn.rc) emit("ctx->update_cr0((int32_t)ctx->r[%u]);", insn.rd);
+             break;
+ 
+         case PPCInsnType::SUBFC:
+@@ -130,18 +150,15 @@ namespace gcrecomp {
+         case PPCInsnType::SUBFZE:
+             emit("{ uint64_t t = (uint64_t)~ctx->r[%u] + ctx->xer_ca(); ctx->r[%u] = (uint32_t)t; ctx->set_xer_ca(t >> 32); }",
+                  insn.ra, insn.rd);
+-            if (insn.rc) emit("ctx->update_cr0((int32_t)ctx->r[%u]);", insn.rd);
+             break;
+ 
+         case PPCInsnType::SUBFME:
+             emit("{ uint64_t t = (uint64_t)~ctx->r[%u] + (uint64_t)0xFFFFFFFF + ctx->xer_ca(); ctx->r[%u] = (uint32_t)t; ctx->set_xer_ca(t >> 32); }",
+                  insn.ra, insn.rd);
+-            if (insn.rc) emit("ctx->update_cr0((int32_t)ctx->r[%u]);", insn.rd);
+             break;
+ 
+         case PPCInsnType::NEG:
+             emit("ctx->r[%u] = -ctx->r[%u];", insn.rd, insn.ra);
+-            if (insn.rc) emit("ctx->update_cr0((int32_t)ctx->r[%u]);", insn.rd);
+             break;
+ 
+         case PPCInsnType::MULLI:
+@@ -150,7 +167,6 @@ namespace gcrecomp {
+ 
+         case PPCInsnType::MULLW:
+             emit("ctx->r[%u] = (int32_t)ctx->r[%u] * (int32_t)ctx->r[%u];", insn.rd, insn.ra, insn.rb);
+-            if (insn.rc) emit("ctx->update_cr0((int32_t)ctx->r[%u]);", insn.rd);
+             break;
+ 
+         case PPCInsnType::MULHW:
+@@ -164,11 +180,11 @@ namespace gcrecomp {
+             break;
+ 
+         case PPCInsnType::DIVW:
+-            emit("ctx->r[%u] = (int32_t)ctx->r[%u] / (int32_t)ctx->r[%u];", insn.rd, insn.ra, insn.rb);
++            emit("{ int32_t a = (int32_t)ctx->r[%u], b = (int32_t)ctx->r[%u]; ctx->r[%u] = (b == 0 || (a == INT32_MIN && b == -1)) ? (uint32_t)(a >> 31) : (uint32_t)(a / b); }", insn.ra, insn.rb, insn.rd);
+             break;
+ 
+         case PPCInsnType::DIVWU:
+-            emit("ctx->r[%u] = ctx->r[%u] / ctx->r[%u];", insn.rd, insn.ra, insn.rb);
++            emit("ctx->r[%u] = ctx->r[%u] ? ctx->r[%u] / ctx->r[%u] : 0;", insn.rd, insn.rb, insn.ra, insn.rb);
+             break;
+ 
+         // ==== Integer Compare ====
+@@ -221,22 +237,18 @@ namespace gcrecomp {
+ 
+         case PPCInsnType::AND:
+             emit("ctx->r[%u] = ctx->r[%u] & ctx->r[%u];", insn.ra, insn.rs, insn.rb);
+-            if (insn.rc) emit("ctx->update_cr0((int32_t)ctx->r[%u]);", insn.ra);
+             break;
+ 
+         case PPCInsnType::OR:
+             emit("ctx->r[%u] = ctx->r[%u] | ctx->r[%u];", insn.ra, insn.rs, insn.rb);
+-            if (insn.rc) emit("ctx->update_cr0((int32_t)ctx->r[%u]);", insn.ra);
+             break;
+ 
+         case PPCInsnType::XOR:
+             emit("ctx->r[%u] = ctx->r[%u] ^ ctx->r[%u];", insn.ra, insn.rs, insn.rb);
+-            if (insn.rc) emit("ctx->update_cr0((int32_t)ctx->r[%u]);", insn.ra);
+             break;
+ 
+         case PPCInsnType::NOR:
+             emit("ctx->r[%u] = ~(ctx->r[%u] | ctx->r[%u]);", insn.ra, insn.rs, insn.rb);
+-            if (insn.rc) emit("ctx->update_cr0((int32_t)ctx->r[%u]);", insn.ra);
+             break;
+ 
+         case PPCInsnType::NAND:
+@@ -257,12 +269,10 @@ namespace gcrecomp {
+ 
+         case PPCInsnType::EXTSB:
+             emit("ctx->r[%u] = (uint32_t)(int32_t)(int8_t)ctx->r[%u];", insn.ra, insn.rs);
+-            if (insn.rc) emit("ctx->update_cr0((int32_t)ctx->r[%u]);", insn.ra);
+             break;
+ 
+         case PPCInsnType::EXTSH:
+             emit("ctx->r[%u] = (uint32_t)(int32_t)(int16_t)ctx->r[%u];", insn.ra, insn.rs);
+-            if (insn.rc) emit("ctx->update_cr0((int32_t)ctx->r[%u]);", insn.ra);
+             break;
+ 
+         case PPCInsnType::CNTLZW:
+@@ -281,12 +291,12 @@ namespace gcrecomp {
+             break;
+ 
+         case PPCInsnType::SRAW:
+-            emit("{ int32_t s = (int32_t)ctx->r[%u]; uint32_t n = ctx->r[%u] & 0x3F; if (n > 31) { ctx->r[%u] = s >> 31; ctx->set_xer_ca(s < 0); } else { ctx->r[%u] = (uint32_t)(s >> n); ctx->set_xer_ca(s < 0 && (s & ((1 << n) - 1))); } }",
++            emit("{ int32_t s = (int32_t)ctx->r[%u]; uint32_t n = ctx->r[%u] & 0x3F; if (n > 31) { ctx->r[%u] = s >> 31; ctx->set_xer_ca(s < 0); } else { ctx->r[%u] = (uint32_t)(s >> n); ctx->set_xer_ca(s < 0 && ((uint32_t)s & ((1u << n) - 1))); } }",
+                  insn.rs, insn.rb, insn.ra, insn.ra);
+             break;
+ 
+         case PPCInsnType::SRAWI:
+-            emit("{ int32_t s = (int32_t)ctx->r[%u]; ctx->r[%u] = (uint32_t)(s >> %u); ctx->set_xer_ca(s < 0 && (s & ((1 << %u) - 1))); }",
++            emit("{ int32_t s = (int32_t)ctx->r[%u]; ctx->r[%u] = (uint32_t)(s >> %u); ctx->set_xer_ca(s < 0 && ((uint32_t)s & ((1u << %u) - 1))); }",
+                  insn.rs, insn.ra, insn.sh, insn.sh);
+             break;
+ 
+@@ -301,7 +311,6 @@ namespace gcrecomp {
+                 emit("ctx->r[%u] = ctx->r[%u] & 0x%08X;", insn.ra, insn.rs, mask);
+             else
+                 emit("ctx->r[%u] = PPC_ROTL32(ctx->r[%u], %u) & 0x%08X;", insn.ra, insn.rs, insn.sh, mask);
+-            if (insn.rc) emit("ctx->update_cr0((int32_t)ctx->r[%u]);", insn.ra);
+             break;
+         }
+ 
+@@ -365,13 +374,13 @@ namespace gcrecomp {
+ 
+         // Load indexed
+         case PPCInsnType::LBZX:
+-            emit("ctx->r[%u] = MEM_READ8(ctx->r[%u] + ctx->r[%u]);", insn.rd, insn.ra ? insn.ra : 0, insn.rb);
++            emit("ctx->r[%u] = MEM_READ8(%s + ctx->r[%u]);", insn.rd, insn.ra ? (std::string("ctx->r[") + std::to_string(insn.ra) + "]").c_str() : "0", insn.rb);
+             break;
+         case PPCInsnType::LHZX:
+-            emit("ctx->r[%u] = MEM_READ16(ctx->r[%u] + ctx->r[%u]);", insn.rd, insn.ra ? insn.ra : 0, insn.rb);
++            emit("ctx->r[%u] = MEM_READ16(%s + ctx->r[%u]);", insn.rd, insn.ra ? (std::string("ctx->r[") + std::to_string(insn.ra) + "]").c_str() : "0", insn.rb);
+             break;
+         case PPCInsnType::LWZX:
+-            emit("ctx->r[%u] = MEM_READ32(ctx->r[%u] + ctx->r[%u]);", insn.rd, insn.ra ? insn.ra : 0, insn.rb);
++            emit("ctx->r[%u] = MEM_READ32(%s + ctx->r[%u]);", insn.rd, insn.ra ? (std::string("ctx->r[") + std::to_string(insn.ra) + "]").c_str() : "0", insn.rb);
+             break;
+         case PPCInsnType::LHAX:
+             emit("ctx->r[%u] = (uint32_t)(int32_t)(int16_t)MEM_READ16(%s + ctx->r[%u]);",
+@@ -404,7 +413,7 @@ namespace gcrecomp {
+ 
+         // Load byte-reversed
+         case PPCInsnType::LHBRX:
+-            emit("{ uint16_t v = MEM_READ16(%s + ctx->r[%u]); ctx->r[%u] = (v >> 8) | (v << 8); }",
++            emit("{ uint16_t v = MEM_READ16(%s + ctx->r[%u]); ctx->r[%u] = (uint32_t)(uint16_t)((v >> 8) | (v << 8)); }",
+                  insn.ra ? (std::string("ctx->r[") + std::to_string(insn.ra) + "]").c_str() : "0", insn.rb, insn.rd);
+             break;
+         case PPCInsnType::LWBRX:
+@@ -499,9 +508,7 @@ namespace gcrecomp {
+ 
+         // ==== Load/Store Float ====
+         case PPCInsnType::LFS:
+-            emit("ctx->f[%u] = (double)MEM_READF32(%s + %d); ctx->ps[%u][0] = ctx->ps[%u][1] = MEM_READF32(%s + %d);",
+-                 insn.rd, insn.ra ? (std::string("ctx->r[") + std::to_string(insn.ra) + "]").c_str() : "0", insn.simm,
+-                 insn.rd, insn.rd, insn.ra ? (std::string("ctx->r[") + std::to_string(insn.ra) + "]").c_str() : "0", insn.simm);
++            emit("{ uint32_t ea = %s + %d; ctx->f[%u] = (double)MEM_READF32(ea); ctx->ps[%u][1] = (float)ctx->f[%u]; }", insn.ra ? (std::string("ctx->r[") + std::to_string(insn.ra) + "]").c_str() : "0", insn.simm, insn.rd, insn.rd, insn.rd);
+             break;
+ 
+         case PPCInsnType::LFD:
+@@ -510,8 +517,7 @@ namespace gcrecomp {
+             break;
+ 
+         case PPCInsnType::STFS:
+-            emit("MEM_WRITEF32(%s + %d, (float)ctx->f[%u]);",
+-                 insn.ra ? (std::string("ctx->r[") + std::to_string(insn.ra) + "]").c_str() : "0", insn.simm, insn.rs);
++            emit("MEM_WRITE32(%s + %d, ppc_single_bits(ctx->f[%u]));", insn.ra ? (std::string("ctx->r[") + std::to_string(insn.ra) + "]").c_str() : "0", insn.simm, insn.rs);
+             break;
+ 
+         case PPCInsnType::STFD:
+@@ -521,16 +527,14 @@ namespace gcrecomp {
+ 
+         // Float load/store with update
+         case PPCInsnType::LFSU:
+-            emit("ctx->r[%u] += %d; ctx->f[%u] = (double)MEM_READF32(ctx->r[%u]); ctx->ps[%u][0] = ctx->ps[%u][1] = (float)ctx->f[%u];",
+-                 insn.ra, insn.simm, insn.rd, insn.ra, insn.rd, insn.rd, insn.rd);
++            emit("{ uint32_t ea = ctx->r[%u] + %d; ctx->r[%u] = ea; ctx->f[%u] = (double)MEM_READF32(ea); ctx->ps[%u][1] = (float)ctx->f[%u]; }", insn.ra, insn.simm, insn.ra, insn.rd, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::LFDU:
+             emit("ctx->r[%u] += %d; ctx->f[%u] = MEM_READF64(ctx->r[%u]);",
+                  insn.ra, insn.simm, insn.rd, insn.ra);
+             break;
+         case PPCInsnType::STFSU:
+-            emit("{ uint32_t ea = ctx->r[%u] + %d; MEM_WRITEF32(ea, (float)ctx->f[%u]); ctx->r[%u] = ea; }",
+-                 insn.ra, insn.simm, insn.rs, insn.ra);
++            emit("{ uint32_t ea = ctx->r[%u] + %d; MEM_WRITE32(ea, ppc_single_bits(ctx->f[%u])); ctx->r[%u] = ea; }", insn.ra, insn.simm, insn.rs, insn.ra);
+             break;
+         case PPCInsnType::STFDU:
+             emit("{ uint32_t ea = ctx->r[%u] + %d; MEM_WRITEF64(ea, ctx->f[%u]); ctx->r[%u] = ea; }",
+@@ -539,17 +543,17 @@ namespace gcrecomp {
+ 
+         // Float load/store indexed
+         case PPCInsnType::LFSX:
+-            emit("ctx->f[%u] = (double)MEM_READF32(%s + ctx->r[%u]); ctx->ps[%u][0] = ctx->ps[%u][1] = MEM_READF32(%s + ctx->r[%u]);",
+-                 insn.rd, insn.ra ? (std::string("ctx->r[") + std::to_string(insn.ra) + "]").c_str() : "0", insn.rb,
+-                 insn.rd, insn.rd, insn.ra ? (std::string("ctx->r[") + std::to_string(insn.ra) + "]").c_str() : "0", insn.rb);
++            emit("{ uint32_t ea = %s + ctx->r[%u]; ctx->f[%u] = (double)MEM_READF32(ea); ctx->ps[%u][1] = (float)ctx->f[%u]; }", insn.ra ? (std::string("ctx->r[") + std::to_string(insn.ra) + "]").c_str() : "0", insn.rb, insn.rd, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::LFDX:
+             emit("ctx->f[%u] = MEM_READF64(%s + ctx->r[%u]);",
+                  insn.rd, insn.ra ? (std::string("ctx->r[") + std::to_string(insn.ra) + "]").c_str() : "0", insn.rb);
+             break;
++        case PPCInsnType::STFIWX:
++            emit("{ uint64_t b; std::memcpy(&b, &ctx->f[%u], 8); MEM_WRITE32(%s + ctx->r[%u], (uint32_t)b); }", insn.rs, insn.ra ? (std::string("ctx->r[") + std::to_string(insn.ra) + "]").c_str() : "0", insn.rb);
++            break;
+         case PPCInsnType::STFSX:
+-            emit("MEM_WRITEF32(%s + ctx->r[%u], (float)ctx->f[%u]);",
+-                 insn.ra ? (std::string("ctx->r[") + std::to_string(insn.ra) + "]").c_str() : "0", insn.rb, insn.rs);
++            emit("MEM_WRITE32(%s + ctx->r[%u], ppc_single_bits(ctx->f[%u]));", insn.ra ? (std::string("ctx->r[") + std::to_string(insn.ra) + "]").c_str() : "0", insn.rb, insn.rs);
+             break;
+         case PPCInsnType::STFDX:
+             emit("MEM_WRITEF64(%s + ctx->r[%u], ctx->f[%u]);",
+@@ -558,16 +562,14 @@ namespace gcrecomp {
+ 
+         // Float indexed with update
+         case PPCInsnType::LFSUX:
+-            emit("ctx->r[%u] = ctx->r[%u] + ctx->r[%u]; ctx->f[%u] = (double)MEM_READF32(ctx->r[%u]); ctx->ps[%u][0] = ctx->ps[%u][1] = (float)ctx->f[%u];",
+-                 insn.ra, insn.ra, insn.rb, insn.rd, insn.ra, insn.rd, insn.rd, insn.rd);
++            emit("{ uint32_t ea = ctx->r[%u] + ctx->r[%u]; ctx->r[%u] = ea; ctx->f[%u] = (double)MEM_READF32(ea); ctx->ps[%u][1] = (float)ctx->f[%u]; }", insn.ra, insn.rb, insn.ra, insn.rd, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::LFDUX:
+             emit("ctx->r[%u] = ctx->r[%u] + ctx->r[%u]; ctx->f[%u] = MEM_READF64(ctx->r[%u]);",
+                  insn.ra, insn.ra, insn.rb, insn.rd, insn.ra);
+             break;
+         case PPCInsnType::STFSUX:
+-            emit("{ uint32_t ea = ctx->r[%u] + ctx->r[%u]; MEM_WRITEF32(ea, (float)ctx->f[%u]); ctx->r[%u] = ea; }",
+-                 insn.ra, insn.rb, insn.rs, insn.ra);
++            emit("{ uint32_t ea = ctx->r[%u] + ctx->r[%u]; MEM_WRITE32(ea, ppc_single_bits(ctx->f[%u])); ctx->r[%u] = ea; }", insn.ra, insn.rb, insn.rs, insn.ra);
+             break;
+         case PPCInsnType::STFDUX:
+             emit("{ uint32_t ea = ctx->r[%u] + ctx->r[%u]; MEM_WRITEF64(ea, ctx->f[%u]); ctx->r[%u] = ea; }",
+@@ -576,20 +578,16 @@ namespace gcrecomp {
+ 
+         // ==== Floating Point Arithmetic ====
+         case PPCInsnType::FADDS:
+-            emit("ctx->f[%u] = (double)((float)ctx->f[%u] + (float)ctx->f[%u]); ctx->ps[%u][0] = (float)ctx->f[%u];",
+-                 insn.rd, insn.ra, insn.rb, insn.rd, insn.rd);
++            emit("{ float r = (float)(ctx->f[%u] + ctx->f[%u]); ctx->f[%u] = (double)r; ctx->ps[%u][1] = r; }", insn.ra, insn.rb, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::FSUBS:
+-            emit("ctx->f[%u] = (double)((float)ctx->f[%u] - (float)ctx->f[%u]); ctx->ps[%u][0] = (float)ctx->f[%u];",
+-                 insn.rd, insn.ra, insn.rb, insn.rd, insn.rd);
++            emit("{ float r = (float)(ctx->f[%u] - ctx->f[%u]); ctx->f[%u] = (double)r; ctx->ps[%u][1] = r; }", insn.ra, insn.rb, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::FMULS:
+-            emit("ctx->f[%u] = (double)((float)ctx->f[%u] * (float)ctx->f[%u]); ctx->ps[%u][0] = (float)ctx->f[%u];",
+-                 insn.rd, insn.ra, insn.rc_reg, insn.rd, insn.rd);
++            emit("{ float r = (float)(ctx->f[%u] * ctx->f[%u]); ctx->f[%u] = (double)r; ctx->ps[%u][1] = r; }", insn.ra, insn.rc_reg, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::FDIVS:
+-            emit("ctx->f[%u] = (double)((float)ctx->f[%u] / (float)ctx->f[%u]); ctx->ps[%u][0] = (float)ctx->f[%u];",
+-                 insn.rd, insn.ra, insn.rb, insn.rd, insn.rd);
++            emit("{ float r = (float)(ctx->f[%u] / ctx->f[%u]); ctx->f[%u] = (double)r; ctx->ps[%u][1] = r; }", insn.ra, insn.rb, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::FADD:
+             emit("ctx->f[%u] = ctx->f[%u] + ctx->f[%u];", insn.rd, insn.ra, insn.rb);
+@@ -605,32 +603,28 @@ namespace gcrecomp {
+             break;
+ 
+         case PPCInsnType::FMADDS:
+-            emit("ctx->f[%u] = (double)((float)ctx->f[%u] * (float)ctx->f[%u] + (float)ctx->f[%u]);",
+-                 insn.rd, insn.ra, insn.rc_reg, insn.rb);
++            emit("{ float r = (float)(fma(ctx->f[%u], ctx->f[%u], ctx->f[%u])); ctx->f[%u] = (double)r; ctx->ps[%u][1] = r; }", insn.ra, insn.rc_reg, insn.rb, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::FMSUBS:
+-            emit("ctx->f[%u] = (double)((float)ctx->f[%u] * (float)ctx->f[%u] - (float)ctx->f[%u]);",
+-                 insn.rd, insn.ra, insn.rc_reg, insn.rb);
++            emit("{ float r = (float)(fma(ctx->f[%u], ctx->f[%u], -ctx->f[%u])); ctx->f[%u] = (double)r; ctx->ps[%u][1] = r; }", insn.ra, insn.rc_reg, insn.rb, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::FNMSUBS:
+-            emit("ctx->f[%u] = (double)-((float)ctx->f[%u] * (float)ctx->f[%u] - (float)ctx->f[%u]);",
+-                 insn.rd, insn.ra, insn.rc_reg, insn.rb);
++            emit("{ float r = (float)(-fma(ctx->f[%u], ctx->f[%u], -ctx->f[%u])); ctx->f[%u] = (double)r; ctx->ps[%u][1] = r; }", insn.ra, insn.rc_reg, insn.rb, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::FNMADDS:
+-            emit("ctx->f[%u] = (double)-((float)ctx->f[%u] * (float)ctx->f[%u] + (float)ctx->f[%u]);",
+-                 insn.rd, insn.ra, insn.rc_reg, insn.rb);
++            emit("{ float r = (float)(-fma(ctx->f[%u], ctx->f[%u], ctx->f[%u])); ctx->f[%u] = (double)r; ctx->ps[%u][1] = r; }", insn.ra, insn.rc_reg, insn.rb, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::FMADD:
+-            emit("ctx->f[%u] = ctx->f[%u] * ctx->f[%u] + ctx->f[%u];", insn.rd, insn.ra, insn.rc_reg, insn.rb);
++            emit("ctx->f[%u] = fma(ctx->f[%u], ctx->f[%u], ctx->f[%u]);", insn.rd, insn.ra, insn.rc_reg, insn.rb);
+             break;
+         case PPCInsnType::FMSUB:
+-            emit("ctx->f[%u] = ctx->f[%u] * ctx->f[%u] - ctx->f[%u];", insn.rd, insn.ra, insn.rc_reg, insn.rb);
++            emit("ctx->f[%u] = fma(ctx->f[%u], ctx->f[%u], -ctx->f[%u]);", insn.rd, insn.ra, insn.rc_reg, insn.rb);
+             break;
+         case PPCInsnType::FNMADD:
+-            emit("ctx->f[%u] = -(ctx->f[%u] * ctx->f[%u] + ctx->f[%u]);", insn.rd, insn.ra, insn.rc_reg, insn.rb);
++            emit("ctx->f[%u] = -fma(ctx->f[%u], ctx->f[%u], ctx->f[%u]);", insn.rd, insn.ra, insn.rc_reg, insn.rb);
+             break;
+         case PPCInsnType::FNMSUB:
+-            emit("ctx->f[%u] = -(ctx->f[%u] * ctx->f[%u] - ctx->f[%u]);", insn.rd, insn.ra, insn.rc_reg, insn.rb);
++            emit("ctx->f[%u] = -fma(ctx->f[%u], ctx->f[%u], -ctx->f[%u]);", insn.rd, insn.ra, insn.rc_reg, insn.rb);
+             break;
+ 
+         case PPCInsnType::FRES:
+@@ -656,16 +650,13 @@ namespace gcrecomp {
+             emit("ctx->f[%u] = -fabs(ctx->f[%u]);", insn.rd, insn.rb);
+             break;
+         case PPCInsnType::FRSP:
+-            emit("ctx->f[%u] = (double)(float)ctx->f[%u]; ctx->ps[%u][0] = (float)ctx->f[%u];",
+-                 insn.rd, insn.rb, insn.rd, insn.rd);
++            emit("{ float r = (float)ctx->f[%u]; ctx->f[%u] = (double)r; ctx->ps[%u][1] = r; }", insn.rb, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::FCTIWZ:
+-            emit("{ int32_t v = (int32_t)ctx->f[%u]; uint64_t tmp = (uint64_t)(uint32_t)v; std::memcpy(&ctx->f[%u], &tmp, 8); }",
+-                 insn.rb, insn.rd);
++            emit("{ uint64_t v = ppc_fctiw(ctx->f[%u], true); std::memcpy(&ctx->f[%u], &v, 8); }", insn.rb, insn.rd);
+             break;
+         case PPCInsnType::FCTIW:
+-            emit("{ int32_t v = (int32_t)ctx->f[%u]; uint64_t tmp = (uint64_t)(uint32_t)v; std::memcpy(&ctx->f[%u], &tmp, 8); }",
+-                 insn.rb, insn.rd);
++            emit("{ uint64_t v = ppc_fctiw(ctx->f[%u], false); std::memcpy(&ctx->f[%u], &v, 8); }", insn.rb, insn.rd);
+             break;
+         case PPCInsnType::MFFS:
+             emit("{ uint64_t v = (uint64_t)ctx->fpscr; std::memcpy(&ctx->f[%u], &v, 8); }", insn.rd);
+@@ -681,119 +672,117 @@ namespace gcrecomp {
+                  insn.ra, insn.rb, insn.crfd);
+             break;
+ 
+-        // ==== Paired Singles (the GameCube special sauce) ====
++        // ==== Paired Singles (neu: Zwischenvariablen, ps0 = FPR) ====
+         case PPCInsnType::PS_ADD:
+-            emit("ctx->ps[%u][0] = ctx->ps[%u][0] + ctx->ps[%u][0]; ctx->ps[%u][1] = ctx->ps[%u][1] + ctx->ps[%u][1];",
+-                 insn.rd, insn.ra, insn.rb, insn.rd, insn.ra, insn.rb);
++            emit("{ float A0 = ctx->ps0(%u), A1 = ctx->ps[%u][1], B0 = ctx->ps0(%u), B1 = ctx->ps[%u][1], C0 = ctx->ps0(%u), C1 = ctx->ps[%u][1]; (void)A0; (void)A1; (void)B0; (void)B1; (void)C0; (void)C1; float R0 = (float)(A0+B0), R1 = (float)(A1+B1); ctx->ps0(%u) = R0; ctx->ps[%u][1] = R1; }",
++                 insn.ra, insn.ra, insn.rb, insn.rb, insn.rc_reg, insn.rc_reg, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::PS_SUB:
+-            emit("ctx->ps[%u][0] = ctx->ps[%u][0] - ctx->ps[%u][0]; ctx->ps[%u][1] = ctx->ps[%u][1] - ctx->ps[%u][1];",
+-                 insn.rd, insn.ra, insn.rb, insn.rd, insn.ra, insn.rb);
++            emit("{ float A0 = ctx->ps0(%u), A1 = ctx->ps[%u][1], B0 = ctx->ps0(%u), B1 = ctx->ps[%u][1], C0 = ctx->ps0(%u), C1 = ctx->ps[%u][1]; (void)A0; (void)A1; (void)B0; (void)B1; (void)C0; (void)C1; float R0 = (float)(A0-B0), R1 = (float)(A1-B1); ctx->ps0(%u) = R0; ctx->ps[%u][1] = R1; }",
++                 insn.ra, insn.ra, insn.rb, insn.rb, insn.rc_reg, insn.rc_reg, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::PS_MUL:
+-            emit("ctx->ps[%u][0] = ctx->ps[%u][0] * ctx->ps[%u][0]; ctx->ps[%u][1] = ctx->ps[%u][1] * ctx->ps[%u][1];",
+-                 insn.rd, insn.ra, insn.rc_reg, insn.rd, insn.ra, insn.rc_reg);
++            emit("{ float A0 = ctx->ps0(%u), A1 = ctx->ps[%u][1], B0 = ctx->ps0(%u), B1 = ctx->ps[%u][1], C0 = ctx->ps0(%u), C1 = ctx->ps[%u][1]; (void)A0; (void)A1; (void)B0; (void)B1; (void)C0; (void)C1; float R0 = (float)(A0*C0), R1 = (float)(A1*C1); ctx->ps0(%u) = R0; ctx->ps[%u][1] = R1; }",
++                 insn.ra, insn.ra, insn.rb, insn.rb, insn.rc_reg, insn.rc_reg, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::PS_DIV:
+-            emit("ctx->ps[%u][0] = ctx->ps[%u][0] / ctx->ps[%u][0]; ctx->ps[%u][1] = ctx->ps[%u][1] / ctx->ps[%u][1];",
+-                 insn.rd, insn.ra, insn.rb, insn.rd, insn.ra, insn.rb);
++            emit("{ float A0 = ctx->ps0(%u), A1 = ctx->ps[%u][1], B0 = ctx->ps0(%u), B1 = ctx->ps[%u][1], C0 = ctx->ps0(%u), C1 = ctx->ps[%u][1]; (void)A0; (void)A1; (void)B0; (void)B1; (void)C0; (void)C1; float R0 = (float)(A0/B0), R1 = (float)(A1/B1); ctx->ps0(%u) = R0; ctx->ps[%u][1] = R1; }",
++                 insn.ra, insn.ra, insn.rb, insn.rb, insn.rc_reg, insn.rc_reg, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::PS_MADD:
+-            emit("ctx->ps[%u][0] = ctx->ps[%u][0] * ctx->ps[%u][0] + ctx->ps[%u][0]; ctx->ps[%u][1] = ctx->ps[%u][1] * ctx->ps[%u][1] + ctx->ps[%u][1];",
+-                 insn.rd, insn.ra, insn.rc_reg, insn.rb, insn.rd, insn.ra, insn.rc_reg, insn.rb);
++            emit("{ float A0 = ctx->ps0(%u), A1 = ctx->ps[%u][1], B0 = ctx->ps0(%u), B1 = ctx->ps[%u][1], C0 = ctx->ps0(%u), C1 = ctx->ps[%u][1]; (void)A0; (void)A1; (void)B0; (void)B1; (void)C0; (void)C1; float R0 = (float)(ps_madd_f(A0,C0,B0)), R1 = (float)(ps_madd_f(A1,C1,B1)); ctx->ps0(%u) = R0; ctx->ps[%u][1] = R1; }",
++                 insn.ra, insn.ra, insn.rb, insn.rb, insn.rc_reg, insn.rc_reg, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::PS_MSUB:
+-            emit("ctx->ps[%u][0] = ctx->ps[%u][0] * ctx->ps[%u][0] - ctx->ps[%u][0]; ctx->ps[%u][1] = ctx->ps[%u][1] * ctx->ps[%u][1] - ctx->ps[%u][1];",
+-                 insn.rd, insn.ra, insn.rc_reg, insn.rb, insn.rd, insn.ra, insn.rc_reg, insn.rb);
++            emit("{ float A0 = ctx->ps0(%u), A1 = ctx->ps[%u][1], B0 = ctx->ps0(%u), B1 = ctx->ps[%u][1], C0 = ctx->ps0(%u), C1 = ctx->ps[%u][1]; (void)A0; (void)A1; (void)B0; (void)B1; (void)C0; (void)C1; float R0 = (float)(ps_msub_f(A0,C0,B0)), R1 = (float)(ps_msub_f(A1,C1,B1)); ctx->ps0(%u) = R0; ctx->ps[%u][1] = R1; }",
++                 insn.ra, insn.ra, insn.rb, insn.rb, insn.rc_reg, insn.rc_reg, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::PS_NMADD:
+-            emit("ctx->ps[%u][0] = -(ctx->ps[%u][0] * ctx->ps[%u][0] + ctx->ps[%u][0]); ctx->ps[%u][1] = -(ctx->ps[%u][1] * ctx->ps[%u][1] + ctx->ps[%u][1]);",
+-                 insn.rd, insn.ra, insn.rc_reg, insn.rb, insn.rd, insn.ra, insn.rc_reg, insn.rb);
++            emit("{ float A0 = ctx->ps0(%u), A1 = ctx->ps[%u][1], B0 = ctx->ps0(%u), B1 = ctx->ps[%u][1], C0 = ctx->ps0(%u), C1 = ctx->ps[%u][1]; (void)A0; (void)A1; (void)B0; (void)B1; (void)C0; (void)C1; float R0 = (float)(-ps_madd_f(A0,C0,B0)), R1 = (float)(-ps_madd_f(A1,C1,B1)); ctx->ps0(%u) = R0; ctx->ps[%u][1] = R1; }",
++                 insn.ra, insn.ra, insn.rb, insn.rb, insn.rc_reg, insn.rc_reg, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::PS_NMSUB:
+-            emit("ctx->ps[%u][0] = -(ctx->ps[%u][0] * ctx->ps[%u][0] - ctx->ps[%u][0]); ctx->ps[%u][1] = -(ctx->ps[%u][1] * ctx->ps[%u][1] - ctx->ps[%u][1]);",
+-                 insn.rd, insn.ra, insn.rc_reg, insn.rb, insn.rd, insn.ra, insn.rc_reg, insn.rb);
++            emit("{ float A0 = ctx->ps0(%u), A1 = ctx->ps[%u][1], B0 = ctx->ps0(%u), B1 = ctx->ps[%u][1], C0 = ctx->ps0(%u), C1 = ctx->ps[%u][1]; (void)A0; (void)A1; (void)B0; (void)B1; (void)C0; (void)C1; float R0 = (float)(-ps_msub_f(A0,C0,B0)), R1 = (float)(-ps_msub_f(A1,C1,B1)); ctx->ps0(%u) = R0; ctx->ps[%u][1] = R1; }",
++                 insn.ra, insn.ra, insn.rb, insn.rb, insn.rc_reg, insn.rc_reg, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::PS_MULS0:
+-            emit("ctx->ps[%u][0] = ctx->ps[%u][0] * ctx->ps[%u][0]; ctx->ps[%u][1] = ctx->ps[%u][1] * ctx->ps[%u][0];",
+-                 insn.rd, insn.ra, insn.rc_reg, insn.rd, insn.ra, insn.rc_reg);
++            emit("{ float A0 = ctx->ps0(%u), A1 = ctx->ps[%u][1], B0 = ctx->ps0(%u), B1 = ctx->ps[%u][1], C0 = ctx->ps0(%u), C1 = ctx->ps[%u][1]; (void)A0; (void)A1; (void)B0; (void)B1; (void)C0; (void)C1; float R0 = (float)(A0*C0), R1 = (float)(A1*C0); ctx->ps0(%u) = R0; ctx->ps[%u][1] = R1; }",
++                 insn.ra, insn.ra, insn.rb, insn.rb, insn.rc_reg, insn.rc_reg, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::PS_MULS1:
+-            emit("ctx->ps[%u][0] = ctx->ps[%u][0] * ctx->ps[%u][1]; ctx->ps[%u][1] = ctx->ps[%u][1] * ctx->ps[%u][1];",
+-                 insn.rd, insn.ra, insn.rc_reg, insn.rd, insn.ra, insn.rc_reg);
++            emit("{ float A0 = ctx->ps0(%u), A1 = ctx->ps[%u][1], B0 = ctx->ps0(%u), B1 = ctx->ps[%u][1], C0 = ctx->ps0(%u), C1 = ctx->ps[%u][1]; (void)A0; (void)A1; (void)B0; (void)B1; (void)C0; (void)C1; float R0 = (float)(A0*C1), R1 = (float)(A1*C1); ctx->ps0(%u) = R0; ctx->ps[%u][1] = R1; }",
++                 insn.ra, insn.ra, insn.rb, insn.rb, insn.rc_reg, insn.rc_reg, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::PS_MADDS0:
+-            emit("ctx->ps[%u][0] = ctx->ps[%u][0] * ctx->ps[%u][0] + ctx->ps[%u][0]; ctx->ps[%u][1] = ctx->ps[%u][1] * ctx->ps[%u][0] + ctx->ps[%u][1];",
+-                 insn.rd, insn.ra, insn.rc_reg, insn.rb, insn.rd, insn.ra, insn.rc_reg, insn.rb);
++            emit("{ float A0 = ctx->ps0(%u), A1 = ctx->ps[%u][1], B0 = ctx->ps0(%u), B1 = ctx->ps[%u][1], C0 = ctx->ps0(%u), C1 = ctx->ps[%u][1]; (void)A0; (void)A1; (void)B0; (void)B1; (void)C0; (void)C1; float R0 = (float)(ps_madd_f(A0,C0,B0)), R1 = (float)(ps_madd_f(A1,C0,B1)); ctx->ps0(%u) = R0; ctx->ps[%u][1] = R1; }",
++                 insn.ra, insn.ra, insn.rb, insn.rb, insn.rc_reg, insn.rc_reg, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::PS_MADDS1:
+-            emit("ctx->ps[%u][0] = ctx->ps[%u][0] * ctx->ps[%u][1] + ctx->ps[%u][0]; ctx->ps[%u][1] = ctx->ps[%u][1] * ctx->ps[%u][1] + ctx->ps[%u][1];",
+-                 insn.rd, insn.ra, insn.rc_reg, insn.rb, insn.rd, insn.ra, insn.rc_reg, insn.rb);
++            emit("{ float A0 = ctx->ps0(%u), A1 = ctx->ps[%u][1], B0 = ctx->ps0(%u), B1 = ctx->ps[%u][1], C0 = ctx->ps0(%u), C1 = ctx->ps[%u][1]; (void)A0; (void)A1; (void)B0; (void)B1; (void)C0; (void)C1; float R0 = (float)(ps_madd_f(A0,C1,B0)), R1 = (float)(ps_madd_f(A1,C1,B1)); ctx->ps0(%u) = R0; ctx->ps[%u][1] = R1; }",
++                 insn.ra, insn.ra, insn.rb, insn.rb, insn.rc_reg, insn.rc_reg, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::PS_SUM0:
+-            emit("ctx->ps[%u][0] = ctx->ps[%u][0] + ctx->ps[%u][1]; ctx->ps[%u][1] = ctx->ps[%u][1];",
+-                 insn.rd, insn.ra, insn.rb, insn.rd, insn.rc_reg);
++            emit("{ float A0 = ctx->ps0(%u), A1 = ctx->ps[%u][1], B0 = ctx->ps0(%u), B1 = ctx->ps[%u][1], C0 = ctx->ps0(%u), C1 = ctx->ps[%u][1]; (void)A0; (void)A1; (void)B0; (void)B1; (void)C0; (void)C1; float R0 = (float)(A0+B1), R1 = (float)(C1); ctx->ps0(%u) = R0; ctx->ps[%u][1] = R1; }",
++                 insn.ra, insn.ra, insn.rb, insn.rb, insn.rc_reg, insn.rc_reg, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::PS_SUM1:
+-            emit("ctx->ps[%u][0] = ctx->ps[%u][0]; ctx->ps[%u][1] = ctx->ps[%u][0] + ctx->ps[%u][1];",
+-                 insn.rd, insn.rc_reg, insn.rd, insn.ra, insn.rb);
++            emit("{ float A0 = ctx->ps0(%u), A1 = ctx->ps[%u][1], B0 = ctx->ps0(%u), B1 = ctx->ps[%u][1], C0 = ctx->ps0(%u), C1 = ctx->ps[%u][1]; (void)A0; (void)A1; (void)B0; (void)B1; (void)C0; (void)C1; float R0 = (float)(C0), R1 = (float)(A0+B1); ctx->ps0(%u) = R0; ctx->ps[%u][1] = R1; }",
++                 insn.ra, insn.ra, insn.rb, insn.rb, insn.rc_reg, insn.rc_reg, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::PS_MERGE00:
+-            emit("ctx->ps[%u][0] = ctx->ps[%u][0]; ctx->ps[%u][1] = ctx->ps[%u][0];",
+-                 insn.rd, insn.ra, insn.rd, insn.rb);
++            emit("{ float A0 = ctx->ps0(%u), A1 = ctx->ps[%u][1], B0 = ctx->ps0(%u), B1 = ctx->ps[%u][1], C0 = ctx->ps0(%u), C1 = ctx->ps[%u][1]; (void)A0; (void)A1; (void)B0; (void)B1; (void)C0; (void)C1; float R0 = (float)(A0), R1 = (float)(B0); ctx->ps0(%u) = R0; ctx->ps[%u][1] = R1; }",
++                 insn.ra, insn.ra, insn.rb, insn.rb, insn.rc_reg, insn.rc_reg, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::PS_MERGE01:
+-            emit("ctx->ps[%u][0] = ctx->ps[%u][0]; ctx->ps[%u][1] = ctx->ps[%u][1];",
+-                 insn.rd, insn.ra, insn.rd, insn.rb);
++            emit("{ float A0 = ctx->ps0(%u), A1 = ctx->ps[%u][1], B0 = ctx->ps0(%u), B1 = ctx->ps[%u][1], C0 = ctx->ps0(%u), C1 = ctx->ps[%u][1]; (void)A0; (void)A1; (void)B0; (void)B1; (void)C0; (void)C1; float R0 = (float)(A0), R1 = (float)(B1); ctx->ps0(%u) = R0; ctx->ps[%u][1] = R1; }",
++                 insn.ra, insn.ra, insn.rb, insn.rb, insn.rc_reg, insn.rc_reg, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::PS_MERGE10:
+-            emit("ctx->ps[%u][0] = ctx->ps[%u][1]; ctx->ps[%u][1] = ctx->ps[%u][0];",
+-                 insn.rd, insn.ra, insn.rd, insn.rb);
++            emit("{ float A0 = ctx->ps0(%u), A1 = ctx->ps[%u][1], B0 = ctx->ps0(%u), B1 = ctx->ps[%u][1], C0 = ctx->ps0(%u), C1 = ctx->ps[%u][1]; (void)A0; (void)A1; (void)B0; (void)B1; (void)C0; (void)C1; float R0 = (float)(A1), R1 = (float)(B0); ctx->ps0(%u) = R0; ctx->ps[%u][1] = R1; }",
++                 insn.ra, insn.ra, insn.rb, insn.rb, insn.rc_reg, insn.rc_reg, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::PS_MERGE11:
+-            emit("ctx->ps[%u][0] = ctx->ps[%u][1]; ctx->ps[%u][1] = ctx->ps[%u][1];",
+-                 insn.rd, insn.ra, insn.rd, insn.rb);
++            emit("{ float A0 = ctx->ps0(%u), A1 = ctx->ps[%u][1], B0 = ctx->ps0(%u), B1 = ctx->ps[%u][1], C0 = ctx->ps0(%u), C1 = ctx->ps[%u][1]; (void)A0; (void)A1; (void)B0; (void)B1; (void)C0; (void)C1; float R0 = (float)(A1), R1 = (float)(B1); ctx->ps0(%u) = R0; ctx->ps[%u][1] = R1; }",
++                 insn.ra, insn.ra, insn.rb, insn.rb, insn.rc_reg, insn.rc_reg, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::PS_MR:
+-            emit("ctx->ps[%u][0] = ctx->ps[%u][0]; ctx->ps[%u][1] = ctx->ps[%u][1];",
+-                 insn.rd, insn.rb, insn.rd, insn.rb);
++            emit("{ float A0 = ctx->ps0(%u), A1 = ctx->ps[%u][1], B0 = ctx->ps0(%u), B1 = ctx->ps[%u][1], C0 = ctx->ps0(%u), C1 = ctx->ps[%u][1]; (void)A0; (void)A1; (void)B0; (void)B1; (void)C0; (void)C1; float R0 = (float)(B0), R1 = (float)(B1); ctx->ps0(%u) = R0; ctx->ps[%u][1] = R1; }",
++                 insn.ra, insn.ra, insn.rb, insn.rb, insn.rc_reg, insn.rc_reg, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::PS_NEG:
+-            emit("ctx->ps[%u][0] = -ctx->ps[%u][0]; ctx->ps[%u][1] = -ctx->ps[%u][1];",
+-                 insn.rd, insn.rb, insn.rd, insn.rb);
++            emit("{ float A0 = ctx->ps0(%u), A1 = ctx->ps[%u][1], B0 = ctx->ps0(%u), B1 = ctx->ps[%u][1], C0 = ctx->ps0(%u), C1 = ctx->ps[%u][1]; (void)A0; (void)A1; (void)B0; (void)B1; (void)C0; (void)C1; float R0 = (float)(-B0), R1 = (float)(-B1); ctx->ps0(%u) = R0; ctx->ps[%u][1] = R1; }",
++                 insn.ra, insn.ra, insn.rb, insn.rb, insn.rc_reg, insn.rc_reg, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::PS_ABS:
+-            emit("ctx->ps[%u][0] = fabsf(ctx->ps[%u][0]); ctx->ps[%u][1] = fabsf(ctx->ps[%u][1]);",
+-                 insn.rd, insn.rb, insn.rd, insn.rb);
++            emit("{ float A0 = ctx->ps0(%u), A1 = ctx->ps[%u][1], B0 = ctx->ps0(%u), B1 = ctx->ps[%u][1], C0 = ctx->ps0(%u), C1 = ctx->ps[%u][1]; (void)A0; (void)A1; (void)B0; (void)B1; (void)C0; (void)C1; float R0 = (float)(fabsf(B0)), R1 = (float)(fabsf(B1)); ctx->ps0(%u) = R0; ctx->ps[%u][1] = R1; }",
++                 insn.ra, insn.ra, insn.rb, insn.rb, insn.rc_reg, insn.rc_reg, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::PS_NABS:
+-            emit("ctx->ps[%u][0] = -fabsf(ctx->ps[%u][0]); ctx->ps[%u][1] = -fabsf(ctx->ps[%u][1]);",
+-                 insn.rd, insn.rb, insn.rd, insn.rb);
++            emit("{ float A0 = ctx->ps0(%u), A1 = ctx->ps[%u][1], B0 = ctx->ps0(%u), B1 = ctx->ps[%u][1], C0 = ctx->ps0(%u), C1 = ctx->ps[%u][1]; (void)A0; (void)A1; (void)B0; (void)B1; (void)C0; (void)C1; float R0 = (float)(-fabsf(B0)), R1 = (float)(-fabsf(B1)); ctx->ps0(%u) = R0; ctx->ps[%u][1] = R1; }",
++                 insn.ra, insn.ra, insn.rb, insn.rb, insn.rc_reg, insn.rc_reg, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::PS_RES:
+-            emit("ctx->ps[%u][0] = 1.0f / ctx->ps[%u][0]; ctx->ps[%u][1] = 1.0f / ctx->ps[%u][1];",
+-                 insn.rd, insn.rb, insn.rd, insn.rb);
++            emit("{ float A0 = ctx->ps0(%u), A1 = ctx->ps[%u][1], B0 = ctx->ps0(%u), B1 = ctx->ps[%u][1], C0 = ctx->ps0(%u), C1 = ctx->ps[%u][1]; (void)A0; (void)A1; (void)B0; (void)B1; (void)C0; (void)C1; float R0 = (float)(1.0f/B0), R1 = (float)(1.0f/B1); ctx->ps0(%u) = R0; ctx->ps[%u][1] = R1; }",
++                 insn.ra, insn.ra, insn.rb, insn.rb, insn.rc_reg, insn.rc_reg, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::PS_RSQRTE:
+-            emit("ctx->ps[%u][0] = 1.0f / sqrtf(ctx->ps[%u][0]); ctx->ps[%u][1] = 1.0f / sqrtf(ctx->ps[%u][1]);",
+-                 insn.rd, insn.rb, insn.rd, insn.rb);
++            emit("{ float A0 = ctx->ps0(%u), A1 = ctx->ps[%u][1], B0 = ctx->ps0(%u), B1 = ctx->ps[%u][1], C0 = ctx->ps0(%u), C1 = ctx->ps[%u][1]; (void)A0; (void)A1; (void)B0; (void)B1; (void)C0; (void)C1; float R0 = (float)(1.0f/sqrtf(B0)), R1 = (float)(1.0f/sqrtf(B1)); ctx->ps0(%u) = R0; ctx->ps[%u][1] = R1; }",
++                 insn.ra, insn.ra, insn.rb, insn.rb, insn.rc_reg, insn.rc_reg, insn.rd, insn.rd);
+             break;
+         case PPCInsnType::PS_SEL:
+-            emit("ctx->ps[%u][0] = (ctx->ps[%u][0] >= 0.0f) ? ctx->ps[%u][0] : ctx->ps[%u][0]; ctx->ps[%u][1] = (ctx->ps[%u][1] >= 0.0f) ? ctx->ps[%u][1] : ctx->ps[%u][1];",
+-                 insn.rd, insn.ra, insn.rc_reg, insn.rb, insn.rd, insn.ra, insn.rc_reg, insn.rb);
++            emit("{ float A0 = ctx->ps0(%u), A1 = ctx->ps[%u][1], B0 = ctx->ps0(%u), B1 = ctx->ps[%u][1], C0 = ctx->ps0(%u), C1 = ctx->ps[%u][1]; (void)A0; (void)A1; (void)B0; (void)B1; (void)C0; (void)C1; float R0 = (float)((A0>=0.0f)?C0:B0), R1 = (float)((A1>=0.0f)?C1:B1); ctx->ps0(%u) = R0; ctx->ps[%u][1] = R1; }",
++                 insn.ra, insn.ra, insn.rb, insn.rb, insn.rc_reg, insn.rc_reg, insn.rd, insn.rd);
+             break;
+-
+-        // Paired singles compare
+         case PPCInsnType::PS_CMPU0:
+-            emit("{ float a = ctx->ps[%u][0]; float b = ctx->ps[%u][0]; uint32_t c = (a < b) ? 8 : (a > b) ? 4 : (a == b) ? 2 : 1; ctx->set_cr_field(%u, c); }",
++            emit("{ float a = ctx->ps0(%u); float b = ctx->ps0(%u); uint32_t c = (a < b) ? 8 : (a > b) ? 4 : (a == b) ? 2 : 1; ctx->set_cr_field(%u, c); }",
+                  insn.ra, insn.rb, insn.crfd);
+             break;
+-        case PPCInsnType::PS_CMPU1:
+-            emit("{ float a = ctx->ps[%u][1]; float b = ctx->ps[%u][1]; uint32_t c = (a < b) ? 8 : (a > b) ? 4 : (a == b) ? 2 : 1; ctx->set_cr_field(%u, c); }",
++        case PPCInsnType::PS_CMPO0:
++            emit("{ float a = ctx->ps0(%u); float b = ctx->ps0(%u); uint32_t c = (a < b) ? 8 : (a > b) ? 4 : (a == b) ? 2 : 1; ctx->set_cr_field(%u, c); }",
+                  insn.ra, insn.rb, insn.crfd);
+             break;
+-        case PPCInsnType::PS_CMPO0:
+-            emit("{ float a = ctx->ps[%u][0]; float b = ctx->ps[%u][0]; uint32_t c = (a < b) ? 8 : (a > b) ? 4 : (a == b) ? 2 : 1; ctx->set_cr_field(%u, c); }",
++        case PPCInsnType::PS_CMPU1:
++            emit("{ float a = ctx->ps[%u][1]; float b = ctx->ps[%u][1]; uint32_t c = (a < b) ? 8 : (a > b) ? 4 : (a == b) ? 2 : 1; ctx->set_cr_field(%u, c); }",
+                  insn.ra, insn.rb, insn.crfd);
+             break;
+         case PPCInsnType::PS_CMPO1:
+@@ -802,51 +791,29 @@ namespace gcrecomp {
+             break;
+ 
+         // ==== Paired Singles Quantized Load/Store ====
+-        // For GQR=0 (most common), quantization type is float and scale is 1.
+-        // We emit a runtime helper call that reads the GQR register.
+         case PPCInsnType::PSQ_L:
+-            if (insn.psq_w) {
+-                emit("ctx->ps[%u][0] = PSQ_LOAD_ONE(%s + %d, ctx->gqr[%u]); ctx->ps[%u][1] = 1.0f;",
+-                     insn.rd, insn.ra ? (std::string("ctx->r[") + std::to_string(insn.ra) + "]").c_str() : "0",
+-                     insn.simm, insn.psq_i, insn.rd);
+-            } else {
+-                emit("PSQ_LOAD_PAIR(&ctx->ps[%u][0], &ctx->ps[%u][1], %s + %d, ctx->gqr[%u]);",
+-                     insn.rd, insn.rd,
+-                     insn.ra ? (std::string("ctx->r[") + std::to_string(insn.ra) + "]").c_str() : "0",
+-                     insn.simm, insn.psq_i);
+-            }
++            emit("PSQ_LD(ctx, %u, %s + %d, %u, ctx->gqr[%u]);", insn.rd, insn.ra ? (std::string("ctx->r[") + std::to_string(insn.ra) + "]").c_str() : "0", insn.simm, insn.psq_w, insn.psq_i);
+             break;
+         case PPCInsnType::PSQ_LU:
+-            emit("ctx->r[%u] += %d;", insn.ra, insn.simm);
+-            if (insn.psq_w) {
+-                emit("ctx->ps[%u][0] = PSQ_LOAD_ONE(ctx->r[%u], ctx->gqr[%u]); ctx->ps[%u][1] = 1.0f;",
+-                     insn.rd, insn.ra, insn.psq_i, insn.rd);
+-            } else {
+-                emit("PSQ_LOAD_PAIR(&ctx->ps[%u][0], &ctx->ps[%u][1], ctx->r[%u], ctx->gqr[%u]);",
+-                     insn.rd, insn.rd, insn.ra, insn.psq_i);
+-            }
++            emit("ctx->r[%u] += %d; PSQ_LD(ctx, %u, ctx->r[%u], %u, ctx->gqr[%u]);", insn.ra, insn.simm, insn.rd, insn.ra, insn.psq_w, insn.psq_i);
+             break;
+         case PPCInsnType::PSQ_ST:
+-            if (insn.psq_w) {
+-                emit("PSQ_STORE_ONE(ctx->ps[%u][0], %s + %d, ctx->gqr[%u]);",
+-                     insn.rs, insn.ra ? (std::string("ctx->r[") + std::to_string(insn.ra) + "]").c_str() : "0",
+-                     insn.simm, insn.psq_i);
+-            } else {
+-                emit("PSQ_STORE_PAIR(ctx->ps[%u][0], ctx->ps[%u][1], %s + %d, ctx->gqr[%u]);",
+-                     insn.rs, insn.rs,
+-                     insn.ra ? (std::string("ctx->r[") + std::to_string(insn.ra) + "]").c_str() : "0",
+-                     insn.simm, insn.psq_i);
+-            }
++            emit("PSQ_ST(ctx, %u, %s + %d, %u, ctx->gqr[%u]);", insn.rs, insn.ra ? (std::string("ctx->r[") + std::to_string(insn.ra) + "]").c_str() : "0", insn.simm, insn.psq_w, insn.psq_i);
+             break;
+         case PPCInsnType::PSQ_STU:
+-            emit("ctx->r[%u] += %d;", insn.ra, insn.simm);
+-            if (insn.psq_w) {
+-                emit("PSQ_STORE_ONE(ctx->ps[%u][0], ctx->r[%u], ctx->gqr[%u]);",
+-                     insn.rs, insn.ra, insn.psq_i);
+-            } else {
+-                emit("PSQ_STORE_PAIR(ctx->ps[%u][0], ctx->ps[%u][1], ctx->r[%u], ctx->gqr[%u]);",
+-                     insn.rs, insn.rs, insn.ra, insn.psq_i);
+-            }
++            emit("ctx->r[%u] += %d; PSQ_ST(ctx, %u, ctx->r[%u], %u, ctx->gqr[%u]);", insn.ra, insn.simm, insn.rs, insn.ra, insn.psq_w, insn.psq_i);
++            break;
++        case PPCInsnType::PSQ_LX:
++            emit("PSQ_LD(ctx, %u, %s + ctx->r[%u], %u, ctx->gqr[%u]);", insn.rd, insn.ra ? (std::string("ctx->r[") + std::to_string(insn.ra) + "]").c_str() : "0", insn.rb, insn.psq_w, insn.psq_i);
++            break;
++        case PPCInsnType::PSQ_LUX:
++            emit("ctx->r[%u] += ctx->r[%u]; PSQ_LD(ctx, %u, ctx->r[%u], %u, ctx->gqr[%u]);", insn.ra, insn.rb, insn.rd, insn.ra, insn.psq_w, insn.psq_i);
++            break;
++        case PPCInsnType::PSQ_STX:
++            emit("PSQ_ST(ctx, %u, %s + ctx->r[%u], %u, ctx->gqr[%u]);", insn.rs, insn.ra ? (std::string("ctx->r[") + std::to_string(insn.ra) + "]").c_str() : "0", insn.rb, insn.psq_w, insn.psq_i);
++            break;
++        case PPCInsnType::PSQ_STUX:
++            emit("ctx->r[%u] += ctx->r[%u]; PSQ_ST(ctx, %u, ctx->r[%u], %u, ctx->gqr[%u]);", insn.ra, insn.rb, insn.rs, insn.ra, insn.psq_w, insn.psq_i);
+             break;
+ 
+         // ==== Condition Register Operations ====
+@@ -893,6 +860,11 @@ namespace gcrecomp {
+             else if (insn.spr == 1)  emit("ctx->r[%u] = ctx->xer;", insn.rd);
+             else if (insn.spr >= 912 && insn.spr <= 919)
+                 emit("ctx->r[%u] = ctx->gqr[%u];", insn.rd, insn.spr - 912);
++            else if (insn.spr == 25) emit("ctx->r[%u] = g_sdr1;", insn.rd);
++            else if (insn.spr == 922) emit("ctx->r[%u] = gcrecomp::g_dma_u;", insn.rd);
++            else if (insn.spr == 923) emit("ctx->r[%u] = gcrecomp::g_dma_l;", insn.rd);
++            else if (insn.spr == 26) emit("ctx->r[%u] = ctx->srr0;", insn.rd);
++            else if (insn.spr == 27) emit("ctx->r[%u] = ctx->srr1;", insn.rd);
+             else if (insn.spr == 268) emit("ctx->r[%u] = PPC_MFTBL(); // mftb (TBL)", insn.rd);
+             else if (insn.spr == 269) emit("ctx->r[%u] = PPC_MFTBU(); // mftbu (TBU)", insn.rd);
+             else emit("ctx->r[%u] = 0; // mfspr %u (unhandled)", insn.rd, insn.spr);
+@@ -905,6 +877,11 @@ namespace gcrecomp {
+             else if (insn.spr == 1)  emit("ctx->xer = ctx->r[%u];", insn.rd);
+             else if (insn.spr >= 912 && insn.spr <= 919)
+                 emit("ctx->gqr[%u] = ctx->r[%u];", insn.spr - 912, insn.rd);
++            else if (insn.spr == 25) emit("g_sdr1 = ctx->r[%u];", insn.rd);
++            else if (insn.spr == 922) emit("gcrecomp::g_dma_u = ctx->r[%u];", insn.rd);
++            else if (insn.spr == 923) emit("gcrecomp::g_dma_l = ctx->r[%u] & ~1u; if (ctx->r[%u] & 1) gcrecomp::gc_lc_dma(mem, gcrecomp::g_dma_u, ctx->r[%u]);", insn.rd, insn.rd, insn.rd);
++            else if (insn.spr == 26) emit("ctx->srr0 = ctx->r[%u];", insn.rd);
++            else if (insn.spr == 27) emit("ctx->srr1 = ctx->r[%u];", insn.rd);
+             else emit("// mtspr %u, r%u (unhandled)", insn.spr, insn.rd);
+             break;
+ 
+@@ -931,7 +908,7 @@ namespace gcrecomp {
+                          insn.address + 4, insn.branch_target);
+                 }
+             } else {
+-                emit("goto label_%08X; // b", insn.branch_target);
++                emit("{ %sgoto label_%08X; } // b", POLL_IF_BACK, insn.branch_target);
+             }
+             break;
+ 
+@@ -946,27 +923,27 @@ namespace gcrecomp {
+ 
+             if (skip_ctr && skip_cr) {
+                 // BO=20: unconditional (shouldn't normally appear as bc, but handle it)
+-                emit("goto label_%08X; // bc (always)", insn.branch_target);
++                emit("{ %sgoto label_%08X; } // bc (always)", POLL_IF_BACK, insn.branch_target);
+             } else if (skip_ctr && !skip_cr) {
+                 // Pure CR test (most common: BO=4 bf, BO=12 bt)
+                 bool cr_sense = (bo & 0x08) != 0;
+                 if (cr_sense)
+-                    emit("if (ctx->get_cr_bit(%u)) goto label_%08X; // bt cr%u", bi, insn.branch_target, bi);
++                    emit("if (ctx->get_cr_bit(%u)) { %sgoto label_%08X; } // bt cr%u", bi, POLL_IF_BACK, insn.branch_target, bi);
+                 else
+-                    emit("if (!ctx->get_cr_bit(%u)) goto label_%08X; // bf cr%u", bi, insn.branch_target, bi);
++                    emit("if (!ctx->get_cr_bit(%u)) { %sgoto label_%08X; } // bf cr%u", bi, POLL_IF_BACK, insn.branch_target, bi);
+             } else if (!skip_ctr && skip_cr) {
+                 // CTR decrement only (BO=16 bdnz, BO=18 bdz)
+                 bool ctr_zero = (bo & 0x02) != 0;
+                 if (ctr_zero)
+-                    emit("if (--ctx->ctr == 0) goto label_%08X; // bdz", insn.branch_target);
++                    emit("if (--ctx->ctr == 0) { %sgoto label_%08X; } // bdz", POLL_IF_BACK, insn.branch_target);
+                 else
+-                    emit("if (--ctx->ctr != 0) goto label_%08X; // bdnz", insn.branch_target);
++                    emit("if (--ctx->ctr != 0) { %sgoto label_%08X; } // bdnz", POLL_IF_BACK, insn.branch_target);
+             } else {
+                 // Both CTR and CR test (rare)
+                 bool cr_sense = (bo & 0x08) != 0;
+                 bool ctr_zero = (bo & 0x02) != 0;
+-                emit("{ ctx->ctr--; if (ctx->ctr %s 0 && %sctx->get_cr_bit(%u)) goto label_%08X; } // bc %u, %u",
+-                     ctr_zero ? "==" : "!=", cr_sense ? "" : "!", bi, insn.branch_target, bo, bi);
++                emit("{ ctx->ctr--; if (ctx->ctr %s 0 && %sctx->get_cr_bit(%u)) { %sgoto label_%08X; } } // bc %u, %u",
++                     ctr_zero ? "==" : "!=", cr_sense ? "" : "!", bi, POLL_IF_BACK, insn.branch_target, bo, bi);
+             }
+             break;
+         }
+@@ -974,30 +951,20 @@ namespace gcrecomp {
+         case PPCInsnType::BCLR: {
+             if (insn.is_return()) {
+                 emit("return; // blr");
+-            } else if (insn.link) {
+-                emit("{ uint32_t target = ctx->lr; ctx->lr = 0x%08Xu; CALL_INDIRECT(target, ctx, mem); } // blrl", insn.address + 4);
+             } else {
+-                // Conditional return via LR
+-                uint32_t bo = insn.bo;
+-                uint32_t bi = insn.bi;
+-                bool skip_ctr = (bo & 0x04) != 0;
+-                bool skip_cr  = (bo & 0x10) != 0;
+-
+-                if (skip_ctr && !skip_cr) {
+-                    bool cr_sense = (bo & 0x08) != 0;
+-                    if (cr_sense)
+-                        emit("if (ctx->get_cr_bit(%u)) return; // bclr bt cr%u", bi, bi);
+-                    else
+-                        emit("if (!ctx->get_cr_bit(%u)) return; // bclr bf cr%u", bi, bi);
+-                } else if (!skip_ctr && skip_cr) {
+-                    bool ctr_zero = (bo & 0x02) != 0;
+-                    if (ctr_zero)
+-                        emit("if (--ctx->ctr == 0) return; // bdzlr");
+-                    else
+-                        emit("if (--ctx->ctr != 0) return; // bdnzlr");
+-                } else {
+-                    emit("return; // bclr (unconditional fallback)");
++                // Allgemeine (bedingte) Rückkehr über LR, optional mit Link
++                uint32_t bo = insn.bo, bi = insn.bi;
++                std::string cond;
++                if (!(bo & 0x04)) { emit("ctx->ctr--;"); cond += (bo & 0x02) ? "ctx->ctr == 0" : "ctx->ctr != 0"; }
++                if (!(bo & 0x10)) {
++                    if (!cond.empty()) cond += " && ";
++                    cond += std::string((bo & 0x08) ? "" : "!") + "ctx->get_cr_bit(" + std::to_string(bi) + ")";
+                 }
++                if (cond.empty()) cond = "true";
++                if (insn.link)
++                    emit("if (%s) { uint32_t target = ctx->lr; ctx->lr = 0x%08Xu; CALL_INDIRECT(target, ctx, mem); } // bclrl", cond.c_str(), insn.address + 4);
++                else
++                    emit("if (%s) return; // bclr", cond.c_str());
+             }
+             break;
+         }
+@@ -1032,7 +999,7 @@ namespace gcrecomp {
+             emit("// sc (system call - not expected in game code)");
+             break;
+         case PPCInsnType::RFI:
+-            emit("return; // rfi (return from interrupt)");
++            emit("if (ctx->srr0) { uint32_t t_ = ctx->srr0 | 0x80000000u; ctx->srr0 = 0; if (t_ != ctx->lr && g_func_table.lookup(t_)) CALL_INDIRECT(t_, ctx, mem); } return; // rfi: Sprung nach SRR0 (z. B. SDR1 mit MMU aus setzen)");
+             break;
+         case PPCInsnType::TWI:
+         case PPCInsnType::TW:
+@@ -1061,12 +1028,16 @@ namespace gcrecomp {
+         case PPCInsnType::DCBT:
+         case PPCInsnType::DCBTST:
+         case PPCInsnType::ICBI:
+-            emit("// %s (no-op on x86)", insn.mnemonic.c_str());
++            if (insn.mnemonic == "mtsr")        emit("g_sr[%u] = ctx->r[%u];", insn.uimm, insn.rs);
++            else if (insn.mnemonic == "mtsrin") emit("g_sr[ctx->r[%u] >> 28] = ctx->r[%u];", insn.rb, insn.rs);
++            else if (insn.mnemonic == "mfsr")   emit("ctx->r[%u] = g_sr[%u];", insn.rd, insn.uimm);
++            else if (insn.mnemonic == "mfsrin") emit("ctx->r[%u] = g_sr[ctx->r[%u] >> 28];", insn.rd, insn.rb);
++            else emit("// %s (no-op on x86)", insn.mnemonic.c_str());
+             break;
+ 
+         case PPCInsnType::DCBZ:
+-            emit("std::memset((void*)((uintptr_t)mem->translate(ctx->r[%u] + ctx->r[%u]) & ~31), 0, 32); // dcbz",
+-                 insn.ra, insn.rb);
++            emit("std::memset(mem->translate((%s + ctx->r[%u]) & ~31u), 0, 32); // dcbz",
++                 insn.ra ? (std::string("ctx->r[") + std::to_string(insn.ra) + "]").c_str() : "0", insn.rb);
+             break;
+ 
+         default:

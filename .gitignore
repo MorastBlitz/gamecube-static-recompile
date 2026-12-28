@@ -1,0 +1,9 @@
+.DS_Store
+._*
+__pycache__/
+*.iso
+*.rvz
+*.dol
+*.raw
+*.gxf
+/Das dritte Zeitalter/

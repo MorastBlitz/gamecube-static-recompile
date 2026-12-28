@@ -1,0 +1,17 @@
+cmake_minimum_required(VERSION 3.20)
+project(@SLUG@ CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(GCRECOMP_BUILD_EXAMPLE OFF CACHE BOOL "" FORCE)
+add_subdirectory(../tools/gcrecomp gcrecomp EXCLUDE_FROM_ALL)
+file(GLOB RECOMP_SRC ${CMAKE_SOURCE_DIR}/../recompiled/*.cpp)
+set(GCSCHED_LIB ${CMAKE_SOURCE_DIR}/../gcsched/target/release/libgcsched.a)
+file(GLOB_RECURSE GCSCHED_SRC CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/../gcsched/src/*.rs ${CMAKE_SOURCE_DIR}/../gcsched/src/*.wgsl)
+add_custom_command(OUTPUT ${GCSCHED_LIB}
+  COMMAND cargo build --release --manifest-path ${CMAKE_SOURCE_DIR}/../gcsched/Cargo.toml
+  DEPENDS ${GCSCHED_SRC} ${CMAKE_SOURCE_DIR}/../gcsched/Cargo.toml)
+add_custom_target(gcsched_build DEPENDS ${GCSCHED_LIB})
+add_executable(@SLUG@ main.cpp os_sched.cpp dsp_hle.cpp di_hle.cpp si_hle.cpp exi_hle.cpp spiel.cpp ${RECOMP_SRC})
+add_dependencies(@SLUG@ gcsched_build)
+target_include_directories(@SLUG@ PRIVATE ../recompiled)
+target_compile_options(@SLUG@ PRIVATE -O1 -w -fwrapv)
+target_link_libraries(@SLUG@ PRIVATE gcrecomp_runtime gcrecomp_tools ${GCSCHED_LIB} "-framework Cocoa" "-framework CoreFoundation" "-framework CoreGraphics" "-framework AppKit" "-framework Foundation" "-framework Metal" "-framework QuartzCore" "-framework IOKit" "-framework CoreServices" "-framework Carbon" "-framework MetalKit" "-framework AudioToolbox" "-framework CoreVideo")

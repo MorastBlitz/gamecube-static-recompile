@@ -1,0 +1,29 @@
+# Spieldaten (urheberrechtlich geschützt, nie einchecken)
+*.iso
+*.rvz
+*.gcm
+*.dol
+/dol/
+/memcard*.raw
+/cover/
+/bench/
+# Aus der DOL erzeugt
+/recompiled/
+/conform/out/
+/conform/harness
+/conform/extra.txt
+/conform/*.bin
+/conform/*.pkl
+# Builds und Umgebungen
+/launcher/build/
+/gcsched/target/
+/*.app/
+/venv/
+__pycache__/
+# Eigener Klon, Änderungen als patches/gcrecomp.patch
+/tools/
+# Lokales
+/gc.log
+/settings.ini
+/discs.ini
+.DS_Store
